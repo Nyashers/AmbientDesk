@@ -124,6 +124,7 @@ pub struct UiLiveTelemetry<'a> {
     pub idle_freeze_progress: f32,
     pub idle_freeze_test_active: bool,
     pub update: &'a UpdateSnapshot,
+    pub compiling_shaders: Option<(usize, &'static str)>,
 }
 
 #[derive(Default)]
@@ -1757,7 +1758,7 @@ pub fn draw_settings_ui(
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(
-                                "Зимний GPU-оверлей рабочего стола: снег, сугробы, гирлянда, иней и реакция на звук.",
+                                "Эффекты пока выключены для быстрого старта на любом ПК. Выберите режим ниже или включайте слои вручную.",
                             )
                             .size(11.5)
                             .color(palette::text_secondary()),
@@ -1765,22 +1766,69 @@ pub fn draw_settings_ui(
                         ui.add_space(3.0);
                         ui.label(
                             egui::RichText::new(
-                                "• Крестик (×) сворачивает окно в трей — эффекты остаются активны.\n• Полноэкранные игры ставят автопаузу; свои сцены сохраняйте в «Пресет».",
+                                "- Крестик (x) сворачивает окно в трей - эффекты остаются активны.\n- Вернуть подсказку можно на вкладке \"Система\".",
                             )
                             .size(11.0)
                             .color(palette::text_muted()),
                         );
-                        ui.add_space(5.0);
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if compact_pill_button(ui, "Стандарт", true)
+                                .on_hover_text("Включить снег, гирлянду, стекло и елку (60 FPS)")
+                                .clicked()
+                            {
+                                settings.apply_standard_preset();
+                                action.settings_changed = true;
+                                action.render_quality_changed = true;
+                                action.desktop_blend_changed = true;
+                                action.rebuild_garland = true;
+                            }
+                            if compact_pill_button(ui, "Слабый ПК", false)
+                                .on_hover_text("Легкий снег (450), 30 FPS, эконом-буферы 1/4, без захвата экрана и стекла")
+                                .clicked()
+                            {
+                                settings.apply_low_end_preset();
+                                action.settings_changed = true;
+                                action.render_quality_changed = true;
+                                action.desktop_blend_changed = true;
+                                action.rebuild_garland = true;
+                                action.audio_changed = true;
+                            }
+                            if compact_pill_button(ui, "Настрою сам", false)
+                                .on_hover_text("Закрыть подсказку и включать слои вручную")
+                                .clicked()
+                            {
+                                settings.welcome_dismissed = true;
+                                action.settings_changed = true;
+                            }
+                        });
+                    });
+            }
+
+            if let Some((rem, what)) = live.compiling_shaders {
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(palette::chip_on())
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        palette::accent().gamma_multiply(0.55),
+                    ))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            subtle_hint(ui, "Вернуть подсказку можно на вкладке «Система»");
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if compact_pill_button(ui, "Начать", true).clicked() {
-                                        settings.welcome_dismissed = true;
-                                        action.settings_changed = true;
-                                    }
-                                },
+                            ui.add(egui::Spinner::new().size(13.0).color(palette::accent()));
+                            ui.add_space(4.0);
+                            let txt = if rem > 1 {
+                                format!("Подготовка эффектов ({what})... осталось {rem}")
+                            } else {
+                                format!("Подготовка эффектов ({what})...")
+                            };
+                            ui.label(
+                                egui::RichText::new(txt)
+                                    .size(11.5)
+                                    .color(palette::text_primary()),
                             );
                         });
                     });
@@ -5799,6 +5847,21 @@ fn draw_system_tab(
         ) {
             action.settings_changed = true;
         }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if compact_pill_button(ui, "Режим \"Слабый ПК\"", false)
+                .on_hover_text("30 FPS, эконом 1/4, 450 снежинок, простая физика, без захвата экрана и стекла")
+                .clicked()
+            {
+                settings.apply_low_end_preset();
+                action.settings_changed = true;
+                action.render_quality_changed = true;
+                action.desktop_blend_changed = true;
+                action.rebuild_garland = true;
+                action.audio_changed = true;
+            }
+            subtle_hint(ui, "30 FPS, эконом 1/4, без захвата фона");
+        });
 
         subtle_divider(ui);
 
@@ -6061,6 +6124,7 @@ mod tests {
             idle_freeze_progress: 0.0,
             idle_freeze_test_active: false,
             update: &update,
+            compiling_shaders: None,
         };
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(468.0, 6000.0));
         for tab in [UiTab::Snow, UiTab::Frost, UiTab::Garland, UiTab::Lighting, UiTab::System] {
@@ -6132,6 +6196,7 @@ mod tests {
             idle_freeze_progress: 0.0,
             idle_freeze_test_active: false,
             update: &update,
+            compiling_shaders: None,
         };
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(468.0, 2000.0))),

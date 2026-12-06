@@ -8,8 +8,9 @@ use crate::sim::{
     MAX_LEDGES, MAX_SHOCKWAVES, MAX_VORTICES, MAX_WAKE_NODES, TOTAL_GPU_SNOW,
 };
 use crate::tree_assets::TreeImageData;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Wake, Waker};
 use std::time::Instant;
 use wgpu::util::DeviceExt;
@@ -73,6 +74,8 @@ pub struct FrameUniforms {
 pub struct OverlayRenderStats {
     /// False when the frame was skipped because the surface had nothing to draw into.
     pub rendered: bool,
+    /// True while one or more pipelines required by the active effects are still compiling in the background.
+    pub compiling: bool,
     pub desktop_cap_ms: f32,
     pub gpu_submit_ms: f32,
     pub blur_active: bool,
@@ -334,7 +337,7 @@ pub(crate) struct LightField {
     pub(crate) field_snow_bgs: [wgpu::BindGroup; 2],
     extract_bg: wgpu::BindGroup,
     combine_bgs: [wgpu::BindGroup; 2],
-    ping: usize,
+    pub(crate) ping: usize,
     pub(crate) needs_init: bool,
 }
 
@@ -496,10 +499,50 @@ impl LightField {
 /// Number of `FrostPattern` variants; the crystal bake pipeline is specialised per pattern.
 pub(crate) const FROST_BAKE_PATTERNS: usize = 5;
 
-/// Waits for a pipeline compiled on a worker thread; a panic there (a wgpu validation
-/// error) is re-raised here, as if the pipeline had been created on this thread.
-fn finish_compile<T>(handle: std::thread::JoinHandle<T>) -> T {
-    handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PipelineTaskId {
+    FrostRender,
+    FrostBakeCrystals(u8),
+    SnowStep,
+    DriftsCompute,
+    SnowScene,
+    Garland,
+    Preview,
+    Kawase,
+    LightField,
+    Composite,
+    FrostSim,
+    FrostBakeFields,
+    DriftsRender,
+    WindowDriftsRender,
+    Tree,
+    DesktopBlit,
+    SnowOverlay,
+}
+
+impl PipelineTaskId {
+    fn label_ru(self) -> &'static str {
+        match self {
+            Self::SnowStep | Self::SnowScene | Self::SnowOverlay => "снег",
+            Self::DriftsCompute | Self::DriftsRender | Self::WindowDriftsRender => "сугробы",
+            Self::Garland => "гирлянда",
+            Self::Tree => "ёлка",
+            Self::FrostRender | Self::FrostSim | Self::FrostBakeFields | Self::FrostBakeCrystals(_) => {
+                "морозное стекло"
+            }
+            Self::Kawase => "размытие стекла",
+            Self::Preview => "превью",
+            Self::LightField | Self::Composite | Self::DesktopBlit => "свет и фон",
+        }
+    }
+}
+
+#[derive(Default)]
+struct BgCompilerState {
+    queue: VecDeque<PipelineTaskId>,
+    in_flight: HashSet<PipelineTaskId>,
+    active_workers: usize,
+    current_label: &'static str,
 }
 
 pub(crate) struct FrostNoise {
@@ -537,8 +580,8 @@ impl FrostNoise {
         }
     }
 
-    /// Records the bake passes if the textures are new or any crystal bake parameter changed.
-    /// The encoder must be submitted with this frame's uniforms already written.
+    /// Records the bake passes if the textures are new or any crystal bake parameter changed,
+    /// returning true when the noise textures are ready for `frost_render_pipeline`.
     pub(crate) fn bake_if_stale(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -547,20 +590,26 @@ impl FrostNoise {
         detail: f32,
         scale: f32,
         pattern: u32,
-    ) {
+    ) -> bool {
         let key = (
             (detail * 200.0).round() as i32,
             (scale * 200.0).round() as i32,
             pattern,
         );
         if self.baked_key == Some(key) {
-            return;
+            return true;
         }
+        let (Some(crystals_pipe), Some(fields_pipe)) = (
+            shared.frost_bake_crystals_pipeline_ready(pattern as usize),
+            shared.frost_bake_fields_pipeline_ready(),
+        ) else {
+            return false;
+        };
         run_fullscreen_pass(
             encoder,
             "frost_bake_crystals",
             &self.crystal_view,
-            &shared.frost_bake_crystals_pipelines[(pattern as usize).min(FROST_BAKE_PATTERNS - 1)],
+            crystals_pipe,
             uniform_bg,
             None,
         );
@@ -568,11 +617,12 @@ impl FrostNoise {
             encoder,
             "frost_bake_fields",
             &self.field_view,
-            &shared.frost_bake_fields_pipeline,
+            fields_pipe,
             uniform_bg,
             None,
         );
         self.baked_key = Some(key);
+        true
     }
 }
 
@@ -583,9 +633,38 @@ pub(crate) struct PreviewPipelines {
     pub(crate) composite_premul_pipeline: wgpu::RenderPipeline,
 }
 
+pub(crate) struct GarlandPipelines {
+    pub(crate) wire_pipeline: wgpu::RenderPipeline,
+    pub(crate) bulb_pipeline: wgpu::RenderPipeline,
+    pub(crate) glow_pipeline: wgpu::RenderPipeline,
+}
+
+pub(crate) struct KawasePipelines {
+    pub(crate) seed_pipeline: wgpu::RenderPipeline,
+    pub(crate) down_pipeline: wgpu::RenderPipeline,
+    pub(crate) up_pipeline: wgpu::RenderPipeline,
+}
+
+pub(crate) struct LightFieldPipelines {
+    pub(crate) extract_pipeline: wgpu::RenderPipeline,
+    pub(crate) down_pipeline: wgpu::RenderPipeline,
+    pub(crate) combine_pipeline: wgpu::RenderPipeline,
+}
+
+pub(crate) struct DriftComputePipelines {
+    pub(crate) bins_clear_pipeline: wgpu::ComputePipeline,
+    pub(crate) bins_smooth_pipeline: wgpu::ComputePipeline,
+    pub(crate) ledge_update_pipeline: wgpu::ComputePipeline,
+}
+
 pub struct OverlayShared {
+    device: wgpu::Device,
+    trace_init: bool,
     pub format: wgpu::TextureFormat,
     pub alpha_mode: wgpu::CompositeAlphaMode,
+
+    shader: OnceLock<wgpu::ShaderModule>,
+    sim_shader: OnceLock<wgpu::ShaderModule>,
 
     pub(crate) uniform_bgl: wgpu::BindGroupLayout,
     pub(crate) linear_samp: wgpu::Sampler,
@@ -596,33 +675,36 @@ pub struct OverlayShared {
     pub(crate) light_combine_bgl: wgpu::BindGroupLayout,
     pub(crate) sim_bgl: wgpu::BindGroupLayout,
 
-    pub(crate) tree_pipeline: wgpu::RenderPipeline,
-    pub(crate) drifts_pipeline: wgpu::RenderPipeline,
-    pub(crate) window_drifts_pipeline: wgpu::RenderPipeline,
-    pub(crate) wire_pipeline: wgpu::RenderPipeline,
-    pub(crate) bulb_pipeline: wgpu::RenderPipeline,
-    pub(crate) glow_pipeline: wgpu::RenderPipeline,
-    pub(crate) snow_scene_pipeline: wgpu::RenderPipeline,
-    pub(crate) snow_overlay_pipeline: wgpu::RenderPipeline,
-    composite_pipeline: wgpu::RenderPipeline,
-    desktop_blit_pipeline: wgpu::RenderPipeline,
-    pub(crate) kawase_seed_pipeline: wgpu::RenderPipeline,
-    pub(crate) kawase_down_pipeline: wgpu::RenderPipeline,
-    pub(crate) kawase_up_pipeline: wgpu::RenderPipeline,
-    pub(crate) light_extract_pipeline: wgpu::RenderPipeline,
-    pub(crate) light_down_pipeline: wgpu::RenderPipeline,
-    pub(crate) light_combine_pipeline: wgpu::RenderPipeline,
-    pub(crate) frost_sim_pipeline: wgpu::RenderPipeline,
-    pub(crate) frost_render_pipeline: wgpu::RenderPipeline,
-    /// One per `FrostPattern`, indexed by `pattern as usize`.
-    frost_bake_crystals_pipelines: [wgpu::RenderPipeline; FROST_BAKE_PATTERNS],
-    frost_bake_fields_pipeline: wgpu::RenderPipeline,
-    pub(crate) preview_pipes: PreviewPipelines,
+    tex_layout: wgpu::PipelineLayout,
+    tex2_layout: wgpu::PipelineLayout,
+    u_only_layout: wgpu::PipelineLayout,
+    comp_layout: wgpu::PipelineLayout,
+    frost_render_layout: wgpu::PipelineLayout,
+    light_extract_layout: wgpu::PipelineLayout,
+    light_combine_layout: wgpu::PipelineLayout,
+    sim_pipe_layout: wgpu::PipelineLayout,
+    snow_step_pipe_layout: wgpu::PipelineLayout,
 
-    bins_clear_pipeline: wgpu::ComputePipeline,
-    snow_step_pipeline: wgpu::ComputePipeline,
-    bins_smooth_pipeline: wgpu::ComputePipeline,
-    ledge_update_pipeline: wgpu::ComputePipeline,
+    tree_pipeline: OnceLock<wgpu::RenderPipeline>,
+    drifts_pipeline: OnceLock<wgpu::RenderPipeline>,
+    window_drifts_pipeline: OnceLock<wgpu::RenderPipeline>,
+    garland_pipes: OnceLock<GarlandPipelines>,
+    snow_scene_pipeline: OnceLock<wgpu::RenderPipeline>,
+    snow_overlay_pipeline: OnceLock<wgpu::RenderPipeline>,
+    composite_pipeline: OnceLock<wgpu::RenderPipeline>,
+    desktop_blit_pipeline: OnceLock<wgpu::RenderPipeline>,
+    kawase_pipes: OnceLock<KawasePipelines>,
+    light_pipes: OnceLock<LightFieldPipelines>,
+    frost_sim_pipeline: OnceLock<wgpu::RenderPipeline>,
+    frost_render_pipeline: OnceLock<wgpu::RenderPipeline>,
+    /// One per `FrostPattern`, indexed by `pattern as usize`, compiled lazily on first use.
+    frost_bake_crystals_pipelines: [OnceLock<wgpu::RenderPipeline>; FROST_BAKE_PATTERNS],
+    frost_bake_fields_pipeline: OnceLock<wgpu::RenderPipeline>,
+    preview_pipes: OnceLock<PreviewPipelines>,
+
+    snow_step_pipeline: OnceLock<wgpu::ComputePipeline>,
+    drift_compute_pipes: OnceLock<DriftComputePipelines>,
+    bg_compiler: Mutex<BgCompilerState>,
     pub(crate) quad_ibuf: wgpu::Buffer,
 }
 
@@ -1938,13 +2020,18 @@ impl SimGpuArena {
             settings.snow_window_ledges || clear_ledges || melt_now || has_shed_or_lost;
         let run_snow =
             settings.snow_enabled && (total_active_snow > 0 || cascade_active || cascade_any);
-        if run_bins || run_ledges {
+        let drift_pipes_ready = if run_bins || run_ledges {
+            shared.drift_compute_pipes_ready()
+        } else {
+            None
+        };
+        if let Some(drift_pipes) = drift_pipes_ready {
             let clear_count = clear_ledge_slots.max(1) * self.bins_width;
             let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("bins_clear_pass"),
                 timestamp_writes: None,
             });
-            cp.set_pipeline(&shared.bins_clear_pipeline);
+            cp.set_pipeline(&drift_pipes.bins_clear_pipeline);
             cp.set_bind_group(0, sim_bg, &[]);
             cp.dispatch_workgroups(clear_count.div_ceil(64), 1, 1);
         }
@@ -1955,38 +2042,40 @@ impl SimGpuArena {
                 total_active_snow
             };
             if dispatch_threads > 0 {
+                if let Some(snow_pipe) = shared.snow_step_pipeline_ready() {
+                    let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("snow_step_pass"),
+                        timestamp_writes: None,
+                    });
+                    cp.set_pipeline(snow_pipe);
+                    cp.set_bind_group(0, sim_bg, &[]);
+                    cp.set_bind_group(1, active_light_bg, &[]);
+                    cp.dispatch_workgroups(dispatch_threads.div_ceil(64), 1, 1);
+                }
+            }
+        }
+        if let Some(drift_pipes) = drift_pipes_ready {
+            if run_bins {
                 let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("snow_step_pass"),
+                    label: Some("bins_smooth_pass"),
                     timestamp_writes: None,
                 });
-                cp.set_pipeline(&shared.snow_step_pipeline);
+                cp.set_pipeline(&drift_pipes.bins_smooth_pipeline);
                 cp.set_bind_group(0, sim_bg, &[]);
-                cp.set_bind_group(1, active_light_bg, &[]);
-                cp.dispatch_workgroups(dispatch_threads.div_ceil(64), 1, 1);
+                cp.dispatch_workgroups(self.bins_width.div_ceil(64), 1, 1);
             }
-        }
-        if run_bins {
-            let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("bins_smooth_pass"),
-                timestamp_writes: None,
-            });
-            cp.set_pipeline(&shared.bins_smooth_pipeline);
-            cp.set_bind_group(0, sim_bg, &[]);
-            cp.dispatch_workgroups(self.bins_width.div_ceil(64), 1, 1);
-        }
-        if run_ledges {
-            let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("ledge_update_pass"),
-                timestamp_writes: None,
-            });
-            cp.set_pipeline(&shared.ledge_update_pipeline);
-            cp.set_bind_group(0, sim_bg, &[]);
-            cp.dispatch_workgroups(self.bins_width.div_ceil(64), ledge_dispatch_y, 1);
-            if !paused {
-                sim.consume_ledge_frame_deltas();
+            if run_ledges {
+                let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("ledge_update_pass"),
+                    timestamp_writes: None,
+                });
+                cp.set_pipeline(&drift_pipes.ledge_update_pipeline);
+                cp.set_bind_group(0, sim_bg, &[]);
+                cp.dispatch_workgroups(self.bins_width.div_ceil(64), ledge_dispatch_y, 1);
+                if !paused {
+                    sim.consume_ledge_frame_deltas();
+                }
             }
-        }
-        if run_bins || run_ledges {
             self.sim_ping = 1 - self.sim_ping;
         }
 
@@ -2005,7 +2094,15 @@ impl GpuContext {
         initial_bins: usize,
         initial_quality: RenderQuality,
         initial_monitor_rect: (i32, i32, u32, u32),
+        trace_init: bool,
     ) -> Self {
+        let t0 = Instant::now();
+        let trace = |step: &str| {
+            if trace_init {
+                eprintln!("[verify] gpu: {} (+{} ms)", step, t0.elapsed().as_millis());
+            }
+        };
+
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::DX12,
             flags: wgpu::InstanceFlags::from_build_config(),
@@ -2019,10 +2116,12 @@ impl GpuContext {
             },
             display: None,
         });
+        trace("1/7 instance created (DX12 DxgiFromVisual)");
 
         let overlay_surface = instance
             .create_surface(overlay_window.clone())
             .expect("create overlay wgpu surface");
+        trace("2/7 overlay surface created");
 
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
@@ -2031,6 +2130,16 @@ impl GpuContext {
             apply_limit_buckets: false,
         }))
         .expect("find DX12 GPU adapter");
+        let adapter_info_cache = adapter.get_info();
+        if trace_init {
+            eprintln!(
+                "[verify] gpu: 3/7 adapter ready: {} ({:?}, {:?}) (+{} ms)",
+                adapter_info_cache.name,
+                adapter_info_cache.backend,
+                adapter_info_cache.device_type,
+                t0.elapsed().as_millis()
+            );
+        }
 
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("winter_snow_device"),
@@ -2041,6 +2150,7 @@ impl GpuContext {
             trace: wgpu::Trace::Off,
         }))
         .expect("request wgpu device");
+        trace("4/7 device & queue created");
 
         let (ov_config, ov_format, ov_alpha, ov_present) = configure_transparent_surface_on(
             &adapter,
@@ -2049,9 +2159,22 @@ impl GpuContext {
             overlay_window.inner_size(),
             None,
         );
+        if trace_init {
+            eprintln!(
+                "[verify] gpu: 5/7 overlay surface configured ({}x{}, {:?}, {:?}, {:?}) (+{} ms)",
+                ov_config.width,
+                ov_config.height,
+                ov_format,
+                ov_alpha,
+                ov_present,
+                t0.elapsed().as_millis()
+            );
+        }
 
         let ui = create_egui_surface(&instance, &adapter, &device, ui_window, ov_present);
-        let shared = Arc::new(OverlayShared::new(&device, ov_format, ov_alpha));
+        trace("6/7 ui surface & egui renderer ready");
+
+        let shared = Arc::new(OverlayShared::new(&device, ov_format, ov_alpha, trace_init));
         let overlay = OverlayGpu::new_from_shared(
             &device,
             &queue,
@@ -2063,8 +2186,8 @@ impl GpuContext {
             initial_bins,
             initial_quality,
         );
+        trace("7/7 overlay shared & textures ready (lazy pipelines)");
 
-        let adapter_info_cache = adapter.get_info();
         Self {
             instance,
             adapter,
@@ -2297,21 +2420,124 @@ fn create_egui_surface(
     }
 }
 
+fn wire_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<WireVert>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 8,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32,
+            },
+            wgpu::VertexAttribute {
+                offset: 12,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32,
+            },
+            wgpu::VertexAttribute {
+                offset: 16,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Float32,
+            },
+            wgpu::VertexAttribute {
+                offset: 20,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32,
+            },
+        ],
+    }
+}
+
+fn bulb_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<BulbInst>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 16,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+        ],
+    }
+}
+
+fn snow_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<SnowInst>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 16,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 32,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 48,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Uint32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 64,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 80,
+                shader_location: 5,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+        ],
+    }
+}
+
+fn premul_blend() -> Option<wgpu::BlendState> {
+    Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)
+}
+
+fn additive_blend() -> Option<wgpu::BlendState> {
+    Some(wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+    })
+}
+
 impl OverlayShared {
     fn new(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
+        trace_init: bool,
     ) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("winter_shaders"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders.wgsl").into()),
-        });
-        let sim_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("sim_compute_shaders"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("sim_compute.wgsl").into()),
-        });
-
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("uniform_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -2442,74 +2668,6 @@ impl OverlayShared {
             })
         };
 
-        // Every pipeline compiles its shaders with FXC, which took ~10 s one after another.
-        // Each one is compiled on its own thread and collected before `Self` is built.
-        let make_pipe_with = |label: &'static str,
-                              layout: &wgpu::PipelineLayout,
-                              vs: &'static str,
-                              fs: &'static str,
-                              vb: &[wgpu::VertexBufferLayout<'static>],
-                              target_fmt: wgpu::TextureFormat,
-                              blend: Option<wgpu::BlendState>,
-                              constants: Vec<(&'static str, f64)>| {
-            let buffers: Vec<Option<wgpu::VertexBufferLayout<'static>>> =
-                vb.iter().cloned().map(Some).collect();
-            let (device, shader, layout) = (device.clone(), shader.clone(), layout.clone());
-            std::thread::spawn(move || {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some(vs),
-                        buffers: &buffers,
-                        compilation_options: Default::default(),
-                    },
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some(fs),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: target_fmt,
-                            blend,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                        compilation_options: wgpu::PipelineCompilationOptions {
-                            constants: &constants,
-                            ..Default::default()
-                        },
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            })
-        };
-        let make_pipe = |label: &'static str,
-                         layout: &wgpu::PipelineLayout,
-                         vs: &'static str,
-                         fs: &'static str,
-                         vb: &[wgpu::VertexBufferLayout<'static>],
-                         target_fmt: wgpu::TextureFormat,
-                         blend: Option<wgpu::BlendState>| {
-            make_pipe_with(label, layout, vs, fs, vb, target_fmt, blend, Vec::new())
-        };
-
-        let premul = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-        let additive = Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        });
-
         let tex_layout = make_layout("tex_layout", Some(&tex_samp_bgl));
         let tex2_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("tex2_layout"),
@@ -2525,377 +2683,17 @@ impl OverlayShared {
         let frost_render_layout = make_layout("frost_render_layout", Some(&frost_render_bgl));
         let light_extract_layout = make_layout("light_extract_layout", Some(&light_extract_bgl));
         let light_combine_layout = make_layout("light_combine_layout", Some(&light_combine_bgl));
-
-        let wire_vbl = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<WireVert>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: 8,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 12,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 20,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32,
-                },
-            ],
-        };
-        let bulb_vbl = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<BulbInst>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
-        };
-        let snow_vbl = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<SnowInst>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 48,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Uint32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 64,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 80,
-                    shader_location: 5,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
-        };
-
-        let tree_pipeline = make_pipe(
-            "tree_pipe",
-            &tex2_layout,
-            "vs_tree",
-            "fs_tree",
-            &[],
-            wgpu::TextureFormat::Rgba8Unorm,
-            premul,
-        );
-        let drifts_pipeline = make_pipe(
-            "drifts_pipe",
-            &tex2_layout,
-            "vs_fullscreen",
-            "fs_drifts",
-            &[],
-            wgpu::TextureFormat::Rgba8Unorm,
-            premul,
-        );
-        let window_drifts_pipeline = make_pipe(
-            "window_drifts_pipe",
-            &tex2_layout,
-            "vs_window_drifts",
-            "fs_window_drifts",
-            &[],
-            wgpu::TextureFormat::Rgba8Unorm,
-            premul,
-        );
-        let wire_pipeline = make_pipe(
-            "wire_pipe",
-            &tex_layout,
-            "vs_wire",
-            "fs_wire",
-            &[wire_vbl],
-            wgpu::TextureFormat::Rgba8Unorm,
-            premul,
-        );
-        let bulb_pipeline = make_pipe(
-            "bulb_pipe",
-            &u_only_layout,
-            "vs_bulb",
-            "fs_bulb",
-            &[bulb_vbl.clone()],
-            wgpu::TextureFormat::Rgba8Unorm,
-            premul,
-        );
-        let glow_pipeline = make_pipe(
-            "glow_pipe",
-            &u_only_layout,
-            "vs_glow",
-            "fs_glow",
-            &[bulb_vbl],
-            wgpu::TextureFormat::Rgba16Float,
-            additive,
-        );
-        let snow_scene_pipeline = make_pipe(
-            "snow_scene_pipe",
-            &tex_layout,
-            "vs_snow",
-            "fs_snow",
-            &[snow_vbl.clone()],
-            wgpu::TextureFormat::Rgba8Unorm,
-            premul,
-        );
-        let snow_overlay_pipeline = make_pipe(
-            "snow_overlay_pipe",
-            &tex_layout,
-            "vs_snow",
-            "fs_snow",
-            &[snow_vbl],
-            format,
-            premul,
-        );
-        let composite_pipeline = make_pipe(
-            "composite_pipe",
-            &comp_layout,
-            "vs_fullscreen",
-            "fs_composite",
-            &[],
-            format,
-            None,
-        );
-        let desktop_blit_pipeline = make_pipe(
-            "desktop_blit_pipe",
-            &tex_layout,
-            "vs_fullscreen",
-            "fs_desktop_blit",
-            &[],
-            wgpu::TextureFormat::Bgra8Unorm,
-            None,
-        );
-        let preview_bg_pipeline = make_pipe(
-                "preview_bg_pipe",
-                &u_only_layout,
-                "vs_fullscreen",
-                "fs_preview_bg",
-                &[],
-                wgpu::TextureFormat::Rgba8Unorm,
-                None,
-            );
-        let preview_blit_pipeline = make_pipe(
-                "preview_blit_pipe",
-                &tex_layout,
-                "vs_fullscreen",
-                "fs_preview_blit",
-                &[],
-                format,
-                None,
-            );
-        let preview_present_pipeline = make_pipe(
-                "preview_present_pipe",
-                &tex_layout,
-                "vs_fullscreen",
-                "fs_preview_present",
-                &[],
-                format,
-                None,
-            );
-        let composite_premul_pipeline = make_pipe(
-                "preview_comp_premul_pipe",
-                &comp_layout,
-                "vs_fullscreen",
-                "fs_composite",
-                &[],
-                format,
-                premul,
-            );
-        let kawase_seed_pipeline = make_pipe(
-            "kawase_seed_pipe",
-            &comp_layout,
-            "vs_fullscreen",
-            "fs_frost_blur_seed",
-            &[],
-            wgpu::TextureFormat::Rgba8Unorm,
-            None,
-        );
-        let kawase_down_pipeline = make_pipe(
-            "kawase_down_pipe",
-            &tex_layout,
-            "vs_fullscreen",
-            "fs_kawase_down",
-            &[],
-            wgpu::TextureFormat::Rgba8Unorm,
-            None,
-        );
-        let kawase_up_pipeline = make_pipe(
-            "kawase_up_pipe",
-            &tex_layout,
-            "vs_fullscreen",
-            "fs_kawase_up",
-            &[],
-            wgpu::TextureFormat::Rgba8Unorm,
-            None,
-        );
-        let light_extract_pipeline = make_pipe(
-            "light_extract_pipe",
-            &light_extract_layout,
-            "vs_fullscreen",
-            "fs_light_extract",
-            &[],
-            wgpu::TextureFormat::Rgba16Float,
-            None,
-        );
-        let light_down_pipeline = make_pipe(
-            "light_down_pipe",
-            &tex_layout,
-            "vs_fullscreen",
-            "fs_light_down",
-            &[],
-            wgpu::TextureFormat::Rgba16Float,
-            None,
-        );
-        let light_combine_pipeline = make_pipe(
-            "light_combine_pipe",
-            &light_combine_layout,
-            "vs_fullscreen",
-            "fs_light_combine",
-            &[],
-            wgpu::TextureFormat::Rgba16Float,
-            None,
-        );
-        let frost_sim_pipeline = make_pipe(
-            "frost_sim_pipe",
-            &tex_layout,
-            "vs_fullscreen",
-            "fs_frost_sim",
-            &[],
-            wgpu::TextureFormat::Rgba16Float,
-            None,
-        );
-        let frost_render_pipeline = make_pipe(
-            "frost_render_pipe",
-            &frost_render_layout,
-            "vs_fullscreen",
-            "fs_frost_render",
-            &[],
-            format,
-            premul,
-        );
-        let frost_bake_crystals_pipelines: [_; FROST_BAKE_PATTERNS] = std::array::from_fn(|pattern| {
-            make_pipe_with(
-                "frost_bake_crystals_pipe",
-                &u_only_layout,
-                "vs_fullscreen",
-                "fs_frost_bake_crystals",
-                &[],
-                wgpu::TextureFormat::Rgba16Float,
-                None,
-                vec![("FROST_BAKE_PATTERN", pattern as f64)],
-            )
-        });
-        let frost_bake_fields_pipeline = make_pipe(
-            "frost_bake_fields_pipe",
-            &u_only_layout,
-            "vs_fullscreen",
-            "fs_frost_bake_fields",
-            &[],
-            wgpu::TextureFormat::Rgba8Unorm,
-            None,
-        );
-
         let sim_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sim_pipe_layout"),
             bind_group_layouts: &[Some(&sim_bgl)],
             immediate_size: 0,
         });
-        let snow_step_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("snow_step_pipe_layout"),
-            bind_group_layouts: &[Some(&sim_bgl), Some(&tex_samp_bgl)],
-            immediate_size: 0,
-        });
-        let make_sim_pipe = |label: &'static str, layout: &wgpu::PipelineLayout, entry: &'static str| {
-            let (device, sim_shader, layout) = (device.clone(), sim_shader.clone(), layout.clone());
-            std::thread::spawn(move || {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&layout),
-                    module: &sim_shader,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache: None,
-                })
-            })
-        };
-        let bins_clear_pipeline = make_sim_pipe("bins_clear_pipe", &sim_pipe_layout, "cs_bins_clear");
-        let snow_step_pipeline =
-            make_sim_pipe("snow_step_pipe", &snow_step_pipe_layout, "cs_snow_step");
-        let bins_smooth_pipeline =
-            make_sim_pipe("bins_smooth_pipe", &sim_pipe_layout, "cs_bins_smooth");
-        let ledge_update_pipeline =
-            make_sim_pipe("ledge_update_pipe", &sim_pipe_layout, "cs_ledge_update");
-
-        // Wait for the pipelines compiled in parallel above.
-        let tree_pipeline = finish_compile(tree_pipeline);
-        let drifts_pipeline = finish_compile(drifts_pipeline);
-        let window_drifts_pipeline = finish_compile(window_drifts_pipeline);
-        let wire_pipeline = finish_compile(wire_pipeline);
-        let bulb_pipeline = finish_compile(bulb_pipeline);
-        let glow_pipeline = finish_compile(glow_pipeline);
-        let snow_scene_pipeline = finish_compile(snow_scene_pipeline);
-        let snow_overlay_pipeline = finish_compile(snow_overlay_pipeline);
-        let composite_pipeline = finish_compile(composite_pipeline);
-        let desktop_blit_pipeline = finish_compile(desktop_blit_pipeline);
-        let preview_bg_pipeline = finish_compile(preview_bg_pipeline);
-        let preview_blit_pipeline = finish_compile(preview_blit_pipeline);
-        let preview_present_pipeline = finish_compile(preview_present_pipeline);
-        let composite_premul_pipeline = finish_compile(composite_premul_pipeline);
-        let kawase_seed_pipeline = finish_compile(kawase_seed_pipeline);
-        let kawase_down_pipeline = finish_compile(kawase_down_pipeline);
-        let kawase_up_pipeline = finish_compile(kawase_up_pipeline);
-        let light_extract_pipeline = finish_compile(light_extract_pipeline);
-        let light_down_pipeline = finish_compile(light_down_pipeline);
-        let light_combine_pipeline = finish_compile(light_combine_pipeline);
-        let frost_sim_pipeline = finish_compile(frost_sim_pipeline);
-        let frost_render_pipeline = finish_compile(frost_render_pipeline);
-        let frost_bake_fields_pipeline = finish_compile(frost_bake_fields_pipeline);
-        let bins_clear_pipeline = finish_compile(bins_clear_pipeline);
-        let snow_step_pipeline = finish_compile(snow_step_pipeline);
-        let bins_smooth_pipeline = finish_compile(bins_smooth_pipeline);
-        let ledge_update_pipeline = finish_compile(ledge_update_pipeline);
-        let frost_bake_crystals_pipelines = frost_bake_crystals_pipelines.map(finish_compile);
-        let preview_pipes = PreviewPipelines {
-            preview_bg_pipeline,
-            preview_blit_pipeline,
-            preview_present_pipeline,
-            composite_premul_pipeline,
-        };
+        let snow_step_pipe_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("snow_step_pipe_layout"),
+                bind_group_layouts: &[Some(&sim_bgl), Some(&tex_samp_bgl)],
+                immediate_size: 0,
+            });
 
         let quad_indices: [u16; 6] = [0, 1, 2, 1, 3, 2];
         let quad_ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2905,8 +2703,12 @@ impl OverlayShared {
         });
 
         Self {
+            device: device.clone(),
+            trace_init,
             format,
             alpha_mode,
+            shader: OnceLock::new(),
+            sim_shader: OnceLock::new(),
             uniform_bgl,
             linear_samp,
             tex_samp_bgl,
@@ -2915,33 +2717,850 @@ impl OverlayShared {
             light_extract_bgl,
             light_combine_bgl,
             sim_bgl,
-            tree_pipeline,
-            drifts_pipeline,
-            window_drifts_pipeline,
-            wire_pipeline,
-            bulb_pipeline,
-            glow_pipeline,
-            snow_scene_pipeline,
-            snow_overlay_pipeline,
-            composite_pipeline,
-            desktop_blit_pipeline,
-            kawase_seed_pipeline,
-            kawase_down_pipeline,
-            kawase_up_pipeline,
-            light_extract_pipeline,
-            light_down_pipeline,
-            light_combine_pipeline,
-            frost_sim_pipeline,
-            frost_render_pipeline,
-            frost_bake_crystals_pipelines,
-            frost_bake_fields_pipeline,
-            preview_pipes,
-            bins_clear_pipeline,
-            snow_step_pipeline,
-            bins_smooth_pipeline,
-            ledge_update_pipeline,
+            tex_layout,
+            tex2_layout,
+            u_only_layout,
+            comp_layout,
+            frost_render_layout,
+            light_extract_layout,
+            light_combine_layout,
+            sim_pipe_layout,
+            snow_step_pipe_layout,
+            tree_pipeline: OnceLock::new(),
+            drifts_pipeline: OnceLock::new(),
+            window_drifts_pipeline: OnceLock::new(),
+            garland_pipes: OnceLock::new(),
+            snow_scene_pipeline: OnceLock::new(),
+            snow_overlay_pipeline: OnceLock::new(),
+            composite_pipeline: OnceLock::new(),
+            desktop_blit_pipeline: OnceLock::new(),
+            kawase_pipes: OnceLock::new(),
+            light_pipes: OnceLock::new(),
+            frost_sim_pipeline: OnceLock::new(),
+            frost_render_pipeline: OnceLock::new(),
+            frost_bake_crystals_pipelines: std::array::from_fn(|_| OnceLock::new()),
+            frost_bake_fields_pipeline: OnceLock::new(),
+            preview_pipes: OnceLock::new(),
+            snow_step_pipeline: OnceLock::new(),
+            drift_compute_pipes: OnceLock::new(),
+            bg_compiler: Mutex::new(BgCompilerState::default()),
             quad_ibuf,
         }
+    }
+
+    pub fn compiling_status(&self) -> Option<(usize, &'static str)> {
+        let g = self.bg_compiler.lock().unwrap_or_else(|e| e.into_inner());
+        let rem = g.in_flight.len();
+        if rem == 0 {
+            None
+        } else {
+            Some((rem, g.current_label))
+        }
+    }
+
+    fn is_task_ready(&self, task: PipelineTaskId) -> bool {
+        match task {
+            PipelineTaskId::FrostRender => self.frost_render_pipeline.get().is_some(),
+            PipelineTaskId::FrostBakeCrystals(p) => self.frost_bake_crystals_pipelines
+                [(p as usize).min(FROST_BAKE_PATTERNS - 1)]
+            .get()
+            .is_some(),
+            PipelineTaskId::SnowStep => self.snow_step_pipeline.get().is_some(),
+            PipelineTaskId::DriftsCompute => self.drift_compute_pipes.get().is_some(),
+            PipelineTaskId::SnowScene => self.snow_scene_pipeline.get().is_some(),
+            PipelineTaskId::Garland => self.garland_pipes.get().is_some(),
+            PipelineTaskId::Preview => self.preview_pipes.get().is_some(),
+            PipelineTaskId::Kawase => self.kawase_pipes.get().is_some(),
+            PipelineTaskId::LightField => self.light_pipes.get().is_some(),
+            PipelineTaskId::Composite => self.composite_pipeline.get().is_some(),
+            PipelineTaskId::FrostSim => self.frost_sim_pipeline.get().is_some(),
+            PipelineTaskId::FrostBakeFields => self.frost_bake_fields_pipeline.get().is_some(),
+            PipelineTaskId::DriftsRender => self.drifts_pipeline.get().is_some(),
+            PipelineTaskId::WindowDriftsRender => self.window_drifts_pipeline.get().is_some(),
+            PipelineTaskId::Tree => self.tree_pipeline.get().is_some(),
+            PipelineTaskId::DesktopBlit => self.desktop_blit_pipeline.get().is_some(),
+            PipelineTaskId::SnowOverlay => self.snow_overlay_pipeline.get().is_some(),
+        }
+    }
+
+    fn compile_task(&self, task: PipelineTaskId) {
+        match task {
+            PipelineTaskId::FrostRender => {
+                let _ = self.frost_render_pipeline();
+            }
+            PipelineTaskId::FrostBakeCrystals(p) => {
+                let _ = self.frost_bake_crystals_pipeline(p as usize);
+            }
+            PipelineTaskId::SnowStep => {
+                let _ = self.snow_step_pipeline();
+            }
+            PipelineTaskId::DriftsCompute => {
+                let _ = self.drift_compute_pipes();
+            }
+            PipelineTaskId::SnowScene => {
+                let _ = self.snow_scene_pipeline();
+            }
+            PipelineTaskId::Garland => {
+                let _ = self.garland_pipes();
+            }
+            PipelineTaskId::Preview => {
+                let _ = self.preview_pipes();
+            }
+            PipelineTaskId::Kawase => {
+                let _ = self.kawase_pipes();
+            }
+            PipelineTaskId::LightField => {
+                let _ = self.light_pipes();
+            }
+            PipelineTaskId::Composite => {
+                let _ = self.composite_pipeline();
+            }
+            PipelineTaskId::FrostSim => {
+                let _ = self.frost_sim_pipeline();
+            }
+            PipelineTaskId::FrostBakeFields => {
+                let _ = self.frost_bake_fields_pipeline();
+            }
+            PipelineTaskId::DriftsRender => {
+                let _ = self.drifts_pipeline();
+            }
+            PipelineTaskId::WindowDriftsRender => {
+                let _ = self.window_drifts_pipeline();
+            }
+            PipelineTaskId::Tree => {
+                let _ = self.tree_pipeline();
+            }
+            PipelineTaskId::DesktopBlit => {
+                let _ = self.desktop_blit_pipeline();
+            }
+            PipelineTaskId::SnowOverlay => {
+                let _ = self.snow_overlay_pipeline();
+            }
+        }
+    }
+
+    /// Checks whether every pipeline needed for the active layers is compiled. Any missing
+    /// pipelines are scheduled asynchronously onto a bounded background worker pool
+    /// (`available_parallelism().clamp(1, 4)`) in longest-first order so the UI thread never freezes.
+    /// Returns `true` when all required pipelines are ready right now.
+    pub(crate) fn ensure_needed_pipelines(
+        self: &Arc<Self>,
+        settings: &Settings,
+        edit_mode: bool,
+        desktop_capture_live: bool,
+        preview_open: bool,
+    ) -> bool {
+        let frost_active = settings.frost_mode != crate::settings::FrostMode::Off;
+        let any_visual = settings.snow_enabled
+            || settings.garland_enabled
+            || settings.tree_enabled
+            || settings.accumulate
+            || settings.snow_window_ledges
+            || frost_active
+            || edit_mode;
+
+        if !any_visual && !preview_open {
+            return true;
+        }
+
+        // Longest-processing-time-first ordering so heavy shaders start first on worker threads.
+        let mut needed: Vec<PipelineTaskId> = Vec::with_capacity(16);
+        if frost_active {
+            needed.push(PipelineTaskId::FrostRender);
+            needed.push(PipelineTaskId::FrostBakeCrystals(settings.frost_pattern as u8));
+        }
+        if settings.snow_enabled {
+            needed.push(PipelineTaskId::SnowStep);
+        }
+        if settings.accumulate || settings.snow_window_ledges {
+            needed.push(PipelineTaskId::DriftsCompute);
+        }
+        if settings.snow_enabled {
+            needed.push(PipelineTaskId::SnowScene);
+        }
+        if settings.garland_enabled {
+            needed.push(PipelineTaskId::Garland);
+        }
+        if preview_open {
+            needed.push(PipelineTaskId::Preview);
+        }
+        if frost_active && (desktop_capture_live || (preview_open && settings.desktop_blend_enabled)) && needs_backdrop_blur(settings) {
+            needed.push(PipelineTaskId::Kawase);
+        }
+        if any_visual || preview_open {
+            needed.push(PipelineTaskId::LightField);
+        }
+        if any_visual {
+            needed.push(PipelineTaskId::Composite);
+        }
+        if frost_active {
+            needed.push(PipelineTaskId::FrostSim);
+            needed.push(PipelineTaskId::FrostBakeFields);
+        }
+        if settings.accumulate {
+            needed.push(PipelineTaskId::DriftsRender);
+        }
+        if settings.snow_window_ledges {
+            needed.push(PipelineTaskId::WindowDriftsRender);
+        }
+        if settings.tree_enabled {
+            needed.push(PipelineTaskId::Tree);
+        }
+        if desktop_capture_live {
+            needed.push(PipelineTaskId::DesktopBlit);
+        }
+        if settings.snow_enabled && settings.snow_glass_layer != SnowGlassLayer::BehindGlass {
+            needed.push(PipelineTaskId::SnowOverlay);
+        }
+
+        let mut missing: Vec<PipelineTaskId> = Vec::new();
+        for task in needed {
+            if !self.is_task_ready(task) {
+                missing.push(task);
+            }
+        }
+        if missing.is_empty() {
+            return true;
+        }
+
+        let max_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4);
+
+        let spawn_count = {
+            let mut g = self.bg_compiler.lock().unwrap_or_else(|e| e.into_inner());
+            for task in missing {
+                if !self.is_task_ready(task) && g.in_flight.insert(task) {
+                    if g.current_label.is_empty() {
+                        g.current_label = task.label_ru();
+                    }
+                    g.queue.push_back(task);
+                }
+            }
+            let want = max_workers.min(g.queue.len() + g.active_workers);
+            let to_spawn = want.saturating_sub(g.active_workers);
+            g.active_workers += to_spawn;
+            to_spawn
+        };
+
+        for _ in 0..spawn_count {
+            let shared = Arc::clone(self);
+            std::thread::spawn(move || loop {
+                let next_task = {
+                    let mut g = shared.bg_compiler.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(t) = g.queue.pop_front() {
+                        g.current_label = t.label_ru();
+                        Some(t)
+                    } else {
+                        g.active_workers = g.active_workers.saturating_sub(1);
+                        if g.in_flight.is_empty() {
+                            g.current_label = "";
+                        }
+                        None
+                    }
+                };
+                let Some(task) = next_task else {
+                    break;
+                };
+                shared.compile_task(task);
+                let mut g = shared.bg_compiler.lock().unwrap_or_else(|e| e.into_inner());
+                g.in_flight.remove(&task);
+                if g.in_flight.is_empty() {
+                    g.current_label = "";
+                } else if let Some(&head) = g.queue.front() {
+                    g.current_label = head.label_ru();
+                }
+            });
+        }
+
+        false
+    }
+
+    pub(crate) fn tree_pipeline_ready(&self) -> Option<&wgpu::RenderPipeline> {
+        self.tree_pipeline.get()
+    }
+    pub(crate) fn drifts_pipeline_ready(&self) -> Option<&wgpu::RenderPipeline> {
+        self.drifts_pipeline.get()
+    }
+    pub(crate) fn window_drifts_pipeline_ready(&self) -> Option<&wgpu::RenderPipeline> {
+        self.window_drifts_pipeline.get()
+    }
+    pub(crate) fn garland_pipes_ready(&self) -> Option<&GarlandPipelines> {
+        self.garland_pipes.get()
+    }
+    pub(crate) fn snow_scene_pipeline_ready(&self) -> Option<&wgpu::RenderPipeline> {
+        self.snow_scene_pipeline.get()
+    }
+    pub(crate) fn snow_overlay_pipeline_ready(&self) -> Option<&wgpu::RenderPipeline> {
+        self.snow_overlay_pipeline.get()
+    }
+    pub(crate) fn composite_pipeline_ready(&self) -> Option<&wgpu::RenderPipeline> {
+        self.composite_pipeline.get()
+    }
+    pub(crate) fn desktop_blit_pipeline_ready(&self) -> Option<&wgpu::RenderPipeline> {
+        self.desktop_blit_pipeline.get()
+    }
+    pub(crate) fn kawase_pipes_ready(&self) -> Option<&KawasePipelines> {
+        self.kawase_pipes.get()
+    }
+    pub(crate) fn light_pipes_ready(&self) -> Option<&LightFieldPipelines> {
+        self.light_pipes.get()
+    }
+    pub(crate) fn frost_sim_pipeline_ready(&self) -> Option<&wgpu::RenderPipeline> {
+        self.frost_sim_pipeline.get()
+    }
+    pub(crate) fn frost_render_pipeline_ready(&self) -> Option<&wgpu::RenderPipeline> {
+        self.frost_render_pipeline.get()
+    }
+    pub(crate) fn frost_bake_crystals_pipeline_ready(&self, pattern: usize) -> Option<&wgpu::RenderPipeline> {
+        self.frost_bake_crystals_pipelines[pattern.min(FROST_BAKE_PATTERNS - 1)].get()
+    }
+    pub(crate) fn frost_bake_fields_pipeline_ready(&self) -> Option<&wgpu::RenderPipeline> {
+        self.frost_bake_fields_pipeline.get()
+    }
+    pub(crate) fn preview_pipes_ready(&self) -> Option<&PreviewPipelines> {
+        self.preview_pipes.get()
+    }
+    pub(crate) fn snow_step_pipeline_ready(&self) -> Option<&wgpu::ComputePipeline> {
+        self.snow_step_pipeline.get()
+    }
+    pub(crate) fn drift_compute_pipes_ready(&self) -> Option<&DriftComputePipelines> {
+        self.drift_compute_pipes.get()
+    }
+
+    fn shader(&self) -> &wgpu::ShaderModule {
+        self.shader.get_or_init(|| {
+            let t0 = Instant::now();
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("winter_shaders"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("shaders.wgsl").into()),
+            });
+            if self.trace_init {
+                eprintln!("[verify] shader module 'winter_shaders' parsed ({} ms)", t0.elapsed().as_millis());
+            }
+            module
+        })
+    }
+
+    fn sim_shader(&self) -> &wgpu::ShaderModule {
+        self.sim_shader.get_or_init(|| {
+            let t0 = Instant::now();
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("sim_compute_shaders"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("sim_compute.wgsl").into()),
+            });
+            if self.trace_init {
+                eprintln!("[verify] shader module 'sim_compute_shaders' parsed ({} ms)", t0.elapsed().as_millis());
+            }
+            module
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_render_pipe(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        label: &'static str,
+        layout: &wgpu::PipelineLayout,
+        vs: &'static str,
+        fs: &'static str,
+        vb: &[wgpu::VertexBufferLayout<'static>],
+        target_fmt: wgpu::TextureFormat,
+        blend: Option<wgpu::BlendState>,
+        constants: &[(&'static str, f64)],
+    ) -> wgpu::RenderPipeline {
+        let buffers: Vec<Option<wgpu::VertexBufferLayout<'static>>> =
+            vb.iter().cloned().map(Some).collect();
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some(vs),
+                buffers: &buffers,
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(fs),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_fmt,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants,
+                    ..Default::default()
+                },
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    fn build_single_render(
+        &self,
+        label: &'static str,
+        layout: &wgpu::PipelineLayout,
+        vs: &'static str,
+        fs: &'static str,
+        vb: &[wgpu::VertexBufferLayout<'static>],
+        target_fmt: wgpu::TextureFormat,
+        blend: Option<wgpu::BlendState>,
+        constants: &[(&'static str, f64)],
+    ) -> wgpu::RenderPipeline {
+        let shader = self.shader();
+        let t0 = Instant::now();
+        let pipe = Self::build_render_pipe(
+            &self.device,
+            shader,
+            label,
+            layout,
+            vs,
+            fs,
+            vb,
+            target_fmt,
+            blend,
+            constants,
+        );
+        if self.trace_init {
+            eprintln!("[verify] compiled pipeline '{}' ({} ms)", label, t0.elapsed().as_millis());
+        }
+        pipe
+    }
+
+    pub(crate) fn tree_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.tree_pipeline.get_or_init(|| {
+            self.build_single_render(
+                "tree_pipe",
+                &self.tex2_layout,
+                "vs_tree",
+                "fs_tree",
+                &[],
+                wgpu::TextureFormat::Rgba8Unorm,
+                premul_blend(),
+                &[],
+            )
+        })
+    }
+
+    pub(crate) fn drifts_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.drifts_pipeline.get_or_init(|| {
+            self.build_single_render(
+                "drifts_pipe",
+                &self.tex2_layout,
+                "vs_fullscreen",
+                "fs_drifts",
+                &[],
+                wgpu::TextureFormat::Rgba8Unorm,
+                premul_blend(),
+                &[],
+            )
+        })
+    }
+
+    pub(crate) fn window_drifts_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.window_drifts_pipeline.get_or_init(|| {
+            self.build_single_render(
+                "window_drifts_pipe",
+                &self.tex2_layout,
+                "vs_window_drifts",
+                "fs_window_drifts",
+                &[],
+                wgpu::TextureFormat::Rgba8Unorm,
+                premul_blend(),
+                &[],
+            )
+        })
+    }
+
+    pub(crate) fn garland_pipes(&self) -> &GarlandPipelines {
+        self.garland_pipes.get_or_init(|| {
+            let t0 = Instant::now();
+            let shader = self.shader();
+            let wire_pipeline = Self::build_render_pipe(
+                &self.device,
+                shader,
+                "wire_pipe",
+                &self.tex_layout,
+                "vs_wire",
+                "fs_wire",
+                &[wire_vertex_layout()],
+                wgpu::TextureFormat::Rgba8Unorm,
+                premul_blend(),
+                &[],
+            );
+            let bulb_pipeline = Self::build_render_pipe(
+                &self.device,
+                shader,
+                "bulb_pipe",
+                &self.u_only_layout,
+                "vs_bulb",
+                "fs_bulb",
+                &[bulb_vertex_layout()],
+                wgpu::TextureFormat::Rgba8Unorm,
+                premul_blend(),
+                &[],
+            );
+            let glow_pipeline = Self::build_render_pipe(
+                &self.device,
+                shader,
+                "glow_pipe",
+                &self.u_only_layout,
+                "vs_glow",
+                "fs_glow",
+                &[bulb_vertex_layout()],
+                wgpu::TextureFormat::Rgba16Float,
+                additive_blend(),
+                &[],
+            );
+            if self.trace_init {
+                eprintln!("[verify] compiled pipeline group 'garland' ({} ms)", t0.elapsed().as_millis());
+            }
+            GarlandPipelines {
+                wire_pipeline,
+                bulb_pipeline,
+                glow_pipeline,
+            }
+        })
+    }
+
+    pub(crate) fn snow_scene_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.snow_scene_pipeline.get_or_init(|| {
+            self.build_single_render(
+                "snow_scene_pipe",
+                &self.tex_layout,
+                "vs_snow",
+                "fs_snow",
+                &[snow_vertex_layout()],
+                wgpu::TextureFormat::Rgba8Unorm,
+                premul_blend(),
+                &[],
+            )
+        })
+    }
+
+    pub(crate) fn snow_overlay_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.snow_overlay_pipeline.get_or_init(|| {
+            self.build_single_render(
+                "snow_overlay_pipe",
+                &self.tex_layout,
+                "vs_snow",
+                "fs_snow",
+                &[snow_vertex_layout()],
+                self.format,
+                premul_blend(),
+                &[],
+            )
+        })
+    }
+
+    pub(crate) fn composite_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.composite_pipeline.get_or_init(|| {
+            self.build_single_render(
+                "composite_pipe",
+                &self.comp_layout,
+                "vs_fullscreen",
+                "fs_composite",
+                &[],
+                self.format,
+                None,
+                &[],
+            )
+        })
+    }
+
+    pub(crate) fn desktop_blit_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.desktop_blit_pipeline.get_or_init(|| {
+            self.build_single_render(
+                "desktop_blit_pipe",
+                &self.tex_layout,
+                "vs_fullscreen",
+                "fs_desktop_blit",
+                &[],
+                wgpu::TextureFormat::Bgra8Unorm,
+                None,
+                &[],
+            )
+        })
+    }
+
+    pub(crate) fn kawase_pipes(&self) -> &KawasePipelines {
+        self.kawase_pipes.get_or_init(|| {
+            let t0 = Instant::now();
+            let shader = self.shader();
+            let seed_pipeline = Self::build_render_pipe(
+                &self.device,
+                shader,
+                "kawase_seed_pipe",
+                &self.comp_layout,
+                "vs_fullscreen",
+                "fs_frost_blur_seed",
+                &[],
+                wgpu::TextureFormat::Rgba8Unorm,
+                None,
+                &[],
+            );
+            let down_pipeline = Self::build_render_pipe(
+                &self.device,
+                shader,
+                "kawase_down_pipe",
+                &self.tex_layout,
+                "vs_fullscreen",
+                "fs_kawase_down",
+                &[],
+                wgpu::TextureFormat::Rgba8Unorm,
+                None,
+                &[],
+            );
+            let up_pipeline = Self::build_render_pipe(
+                &self.device,
+                shader,
+                "kawase_up_pipe",
+                &self.tex_layout,
+                "vs_fullscreen",
+                "fs_kawase_up",
+                &[],
+                wgpu::TextureFormat::Rgba8Unorm,
+                None,
+                &[],
+            );
+            if self.trace_init {
+                eprintln!("[verify] compiled pipeline group 'kawase' ({} ms)", t0.elapsed().as_millis());
+            }
+            KawasePipelines {
+                seed_pipeline,
+                down_pipeline,
+                up_pipeline,
+            }
+        })
+    }
+
+    pub(crate) fn light_pipes(&self) -> &LightFieldPipelines {
+        self.light_pipes.get_or_init(|| {
+            let t0 = Instant::now();
+            let shader = self.shader();
+            let extract_pipeline = Self::build_render_pipe(
+                &self.device,
+                shader,
+                "light_extract_pipe",
+                &self.light_extract_layout,
+                "vs_fullscreen",
+                "fs_light_extract",
+                &[],
+                wgpu::TextureFormat::Rgba16Float,
+                None,
+                &[],
+            );
+            let down_pipeline = Self::build_render_pipe(
+                &self.device,
+                shader,
+                "light_down_pipe",
+                &self.tex_layout,
+                "vs_fullscreen",
+                "fs_light_down",
+                &[],
+                wgpu::TextureFormat::Rgba16Float,
+                None,
+                &[],
+            );
+            let combine_pipeline = Self::build_render_pipe(
+                &self.device,
+                shader,
+                "light_combine_pipe",
+                &self.light_combine_layout,
+                "vs_fullscreen",
+                "fs_light_combine",
+                &[],
+                wgpu::TextureFormat::Rgba16Float,
+                None,
+                &[],
+            );
+            if self.trace_init {
+                eprintln!("[verify] compiled pipeline group 'light_field' ({} ms)", t0.elapsed().as_millis());
+            }
+            LightFieldPipelines {
+                extract_pipeline,
+                down_pipeline,
+                combine_pipeline,
+            }
+        })
+    }
+
+    pub(crate) fn frost_sim_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.frost_sim_pipeline.get_or_init(|| {
+            self.build_single_render(
+                "frost_sim_pipe",
+                &self.tex_layout,
+                "vs_fullscreen",
+                "fs_frost_sim",
+                &[],
+                wgpu::TextureFormat::Rgba16Float,
+                None,
+                &[],
+            )
+        })
+    }
+
+    pub(crate) fn frost_render_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.frost_render_pipeline.get_or_init(|| {
+            self.build_single_render(
+                "frost_render_pipe",
+                &self.frost_render_layout,
+                "vs_fullscreen",
+                "fs_frost_render",
+                &[],
+                self.format,
+                premul_blend(),
+                &[],
+            )
+        })
+    }
+
+    pub(crate) fn frost_bake_crystals_pipeline(&self, pattern: usize) -> &wgpu::RenderPipeline {
+        let idx = pattern.min(FROST_BAKE_PATTERNS - 1);
+        self.frost_bake_crystals_pipelines[idx].get_or_init(|| {
+            self.build_single_render(
+                "frost_bake_crystals_pipe",
+                &self.u_only_layout,
+                "vs_fullscreen",
+                "fs_frost_bake_crystals",
+                &[],
+                wgpu::TextureFormat::Rgba16Float,
+                None,
+                &[("FROST_BAKE_PATTERN", idx as f64)],
+            )
+        })
+    }
+
+    pub(crate) fn frost_bake_fields_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.frost_bake_fields_pipeline.get_or_init(|| {
+            self.build_single_render(
+                "frost_bake_fields_pipe",
+                &self.u_only_layout,
+                "vs_fullscreen",
+                "fs_frost_bake_fields",
+                &[],
+                wgpu::TextureFormat::Rgba8Unorm,
+                None,
+                &[],
+            )
+        })
+    }
+
+    pub(crate) fn preview_pipes(&self) -> &PreviewPipelines {
+        self.preview_pipes.get_or_init(|| {
+            let t0 = Instant::now();
+            let shader = self.shader();
+            let preview_bg_pipeline = Self::build_render_pipe(
+                &self.device,
+                shader,
+                "preview_bg_pipe",
+                &self.u_only_layout,
+                "vs_fullscreen",
+                "fs_preview_bg",
+                &[],
+                wgpu::TextureFormat::Rgba8Unorm,
+                None,
+                &[],
+            );
+            let preview_blit_pipeline = Self::build_render_pipe(
+                &self.device,
+                shader,
+                "preview_blit_pipe",
+                &self.tex_layout,
+                "vs_fullscreen",
+                "fs_preview_blit",
+                &[],
+                self.format,
+                None,
+                &[],
+            );
+            let preview_present_pipeline = Self::build_render_pipe(
+                &self.device,
+                shader,
+                "preview_present_pipe",
+                &self.tex_layout,
+                "vs_fullscreen",
+                "fs_preview_present",
+                &[],
+                self.format,
+                None,
+                &[],
+            );
+            let composite_premul_pipeline = Self::build_render_pipe(
+                &self.device,
+                shader,
+                "preview_comp_premul_pipe",
+                &self.comp_layout,
+                "vs_fullscreen",
+                "fs_composite",
+                &[],
+                self.format,
+                premul_blend(),
+                &[],
+            );
+            if self.trace_init {
+                eprintln!("[verify] compiled pipeline group 'preview' ({} ms)", t0.elapsed().as_millis());
+            }
+            PreviewPipelines {
+                preview_bg_pipeline,
+                preview_blit_pipeline,
+                preview_present_pipeline,
+                composite_premul_pipeline,
+            }
+        })
+    }
+
+    pub(crate) fn snow_step_pipeline(&self) -> &wgpu::ComputePipeline {
+        self.snow_step_pipeline.get_or_init(|| {
+            let sim_shader = self.sim_shader();
+            let t0 = Instant::now();
+            let pipe = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("snow_step_pipe"),
+                layout: Some(&self.snow_step_pipe_layout),
+                module: sim_shader,
+                entry_point: Some("cs_snow_step"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            if self.trace_init {
+                eprintln!("[verify] compiled compute pipeline 'snow_step_pipe' ({} ms)", t0.elapsed().as_millis());
+            }
+            pipe
+        })
+    }
+
+    pub(crate) fn drift_compute_pipes(&self) -> &DriftComputePipelines {
+        self.drift_compute_pipes.get_or_init(|| {
+            let t0 = Instant::now();
+            let sim_shader = self.sim_shader();
+            let make = |label: &'static str, entry: &'static str| {
+                self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&self.sim_pipe_layout),
+                    module: sim_shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            };
+            let bins_clear_pipeline = make("bins_clear_pipe", "cs_bins_clear");
+            let bins_smooth_pipeline = make("bins_smooth_pipe", "cs_bins_smooth");
+            let ledge_update_pipeline = make("ledge_update_pipe", "cs_ledge_update");
+            if self.trace_init {
+                eprintln!("[verify] compiled compute group 'drifts' ({} ms)", t0.elapsed().as_millis());
+            }
+            DriftComputePipelines {
+                bins_clear_pipeline,
+                bins_smooth_pipeline,
+                ledge_update_pipeline,
+            }
+        })
     }
 }
 
@@ -3005,7 +3624,12 @@ impl OverlayGpu {
             make_tex_bind_group(device, tex_samp_bgl, "glow_read_bg", &glow_view, linear_samp);
         let (desktop_tex, desktop_view) = create_desktop_tex(device, desktop_w, desktop_h);
         let blur_pyramid = BlurPyramid::new(device, tex_samp_bgl, linear_samp, w, h);
-        let frost_noise = FrostNoise::new(device, w, h);
+        let frost_noise_div = if quality_div >= 4 { 2 } else { 1 };
+        let frost_noise = FrostNoise::new(
+            device,
+            (w / frost_noise_div).max(1),
+            (h / frost_noise_div).max(1),
+        );
         let fw = (w / 2).max(1);
         let fh = (h / 2).max(1);
         let (fm0, fv0) = create_target_tex(device, "frost_mask_0", fw, fh, wgpu::TextureFormat::Rgba16Float);
@@ -3253,7 +3877,12 @@ impl OverlayGpu {
             create_desktop_tex(device, self.desktop_w, self.desktop_h);
         let blur_pyramid =
             BlurPyramid::new(device, &self.shared.tex_samp_bgl, &self.shared.linear_samp, w, h);
-        let frost_noise = FrostNoise::new(device, w, h);
+        let frost_noise_div = if self.quality_div >= 4 { 2 } else { 1 };
+        let frost_noise = FrostNoise::new(
+            device,
+            (w / frost_noise_div).max(1),
+            (h / frost_noise_div).max(1),
+        );
         let fw = (w / 2).max(1);
         let fh = (h / 2).max(1);
         let (fm0, fv0) =
@@ -3405,6 +4034,15 @@ impl OverlayGpu {
             &self.shared.linear_samp,
             &desktop_view,
         );
+        let old_fn_div = if self.quality_div >= 4 { 2 } else { 1 };
+        let new_fn_div = if new_div >= 4 { 2 } else { 1 };
+        if old_fn_div != new_fn_div {
+            self.frost_noise = FrostNoise::new(
+                device,
+                (w / new_fn_div).max(1),
+                (h / new_fn_div).max(1),
+            );
+        }
         self.frost_render_bgs = make_frost_render_bgs(
             device,
             &self.shared.frost_render_bgl,
@@ -3484,7 +4122,63 @@ impl OverlayGpu {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        if self.frost_needs_init {
+        let frost_u = settings.frost_mode as u32;
+        let any_visual_active = settings.snow_enabled
+            || settings.garland_enabled
+            || settings.tree_enabled
+            || settings.accumulate
+            || settings.snow_window_ledges
+            || frost_u != 0
+            || edit_mode;
+
+        if !any_visual_active {
+            if paused || backdrop_mode == DesktopBackdropMode::Disabled {
+                self.desktop_cap.shutdown(Some(device));
+            }
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("overlay_clear_encoder"),
+            });
+            {
+                let _rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("overlay_empty_clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &frame_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            queue.submit(std::iter::once(encoder.finish()));
+            queue.present(frame);
+            stats.gpu_submit_ms = gpu_t0.elapsed().as_secs_f32() * 1000.0;
+            stats.rendered = true;
+            return stats;
+        }
+
+        let live_cap_wanted = !paused && backdrop_mode == DesktopBackdropMode::LiveCapture;
+        let all_pipes_ready =
+            self.shared
+                .ensure_needed_pipelines(settings, edit_mode, live_cap_wanted, false);
+        stats.compiling = !all_pipes_ready;
+
+        let frost_pipes_ready = frost_u != 0
+            && self.shared.frost_sim_pipeline_ready().is_some()
+            && self.shared.frost_render_pipeline_ready().is_some()
+            && self.shared.frost_bake_fields_pipeline_ready().is_some()
+            && self
+                .shared
+                .frost_bake_crystals_pipeline_ready(settings.frost_pattern as usize)
+                .is_some();
+
+        if self.frost_needs_init && frost_pipes_ready {
             frost_action = FrostAction::RefreezeAll;
             self.frost_needs_init = false;
         }
@@ -3503,21 +4197,25 @@ impl OverlayGpu {
         } else {
             match backdrop_mode {
                 DesktopBackdropMode::LiveCapture => {
-                    let (ready, sync) = self.desktop_cap.update_into_desktop_tex(
-                        device,
-                        queue,
-                        &mut encoder,
-                        &self.shared.tex_samp_bgl,
-                        &self.shared.linear_samp,
-                        &self.uniform_bg,
-                        &self.shared.desktop_blit_pipeline,
-                        &self.desktop_tex,
-                        &self.desktop_view,
-                        self.desktop_w,
-                        self.desktop_h,
-                    );
-                    pending_dx12_sync = sync;
-                    ready
+                    if let Some(blit_pipe) = self.shared.desktop_blit_pipeline_ready() {
+                        let (ready, sync) = self.desktop_cap.update_into_desktop_tex(
+                            device,
+                            queue,
+                            &mut encoder,
+                            &self.shared.tex_samp_bgl,
+                            &self.shared.linear_samp,
+                            &self.uniform_bg,
+                            blit_pipe,
+                            &self.desktop_tex,
+                            &self.desktop_view,
+                            self.desktop_w,
+                            self.desktop_h,
+                        );
+                        pending_dx12_sync = sync;
+                        ready
+                    } else {
+                        false
+                    }
                 }
                 DesktopBackdropMode::FrozenForScreenshot => self.desktop_cap.freeze_snapshot(),
                 DesktopBackdropMode::Disabled => {
@@ -3531,7 +4229,6 @@ impl OverlayGpu {
         let tree_rect: TreeRect = sim.tree_rect(settings);
         let drift_bounds = sim.drift_bounds(settings);
         let style_f = settings.garland_style as u32 as f32;
-        let frost_u = settings.frost_mode as u32;
 
         let (drops_arr, drop_prev_arr, drop_count) = sim.pack_glass_drops_arrays();
         let (ledges_render, ledge_render_count) = sim.pack_ledge_render_array();
@@ -3642,21 +4339,27 @@ impl OverlayGpu {
                 multiview_mask: None,
             });
             if !self.bulb_inst_scratch.is_empty() {
-                rp.set_pipeline(&self.shared.glow_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_vertex_buffer(0, self.bulb_buf.slice(..));
-                rp.draw(0..6, 0..(self.bulb_inst_scratch.len() as u32));
+                if let Some(gp) = self.shared.garland_pipes_ready() {
+                    rp.set_pipeline(&gp.glow_pipeline);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_vertex_buffer(0, self.bulb_buf.slice(..));
+                    rp.draw(0..6, 0..(self.bulb_inst_scratch.len() as u32));
+                }
             }
         }
 
         // Pass 1B: Volumetric Light Field (garland glow + desktop highlights) -> light_field
-        let active_light_idx = self.light_field.update(
-            &mut encoder,
-            &self.uniform_bg,
-            &self.shared.light_extract_pipeline,
-            &self.shared.light_down_pipeline,
-            &self.shared.light_combine_pipeline,
-        );
+        let active_light_idx = if let Some(light_pipes) = self.shared.light_pipes_ready() {
+            self.light_field.update(
+                &mut encoder,
+                &self.uniform_bg,
+                &light_pipes.extract_pipeline,
+                &light_pipes.down_pipeline,
+                &light_pipes.combine_pipeline,
+            )
+        } else {
+            self.light_field.ping
+        };
 
         let sim_step = self.sim_arena.step(
             &mut encoder,
@@ -3674,20 +4377,29 @@ impl OverlayGpu {
         let cascade_any = sim_step.cascade_any;
 
         // Pass 0: Frost / Condensation wipe simulation (when enabled or explicitly reset)
-        let active_frost_idx = run_frost_sim_step(
-            &mut encoder,
-            &self.frost_views,
-            &self.frost_mask_bgs,
-            &mut self.frost_ping,
-            &self.shared.frost_sim_pipeline,
-            &self.uniform_bg,
-            (!paused && frost_u != 0) || frost_action != FrostAction::None,
-        );
+        let run_frost_sim = (!paused && frost_u != 0) || frost_action != FrostAction::None;
+        let active_frost_idx = if run_frost_sim {
+            if let Some(sim_pipe) = self.shared.frost_sim_pipeline_ready() {
+                run_frost_sim_step(
+                    &mut encoder,
+                    &self.frost_views,
+                    &self.frost_mask_bgs,
+                    &mut self.frost_ping,
+                    sim_pipe,
+                    &self.uniform_bg,
+                    true,
+                )
+            } else {
+                self.frost_ping
+            }
+        } else {
+            self.frost_ping
+        };
 
         let snow_slices = snow_glass_slices(
             layer_counts,
-            settings.snow_enabled,
-            cascade_any,
+            settings.snow_enabled && self.shared.snow_step_pipeline_ready().is_some(),
+            cascade_any && self.shared.snow_step_pipeline_ready().is_some(),
             settings.snow_glass_layer,
         );
 
@@ -3711,94 +4423,113 @@ impl OverlayGpu {
             });
 
             if snow_slices.pre_scene_end > snow_slices.pre_scene_start {
-                rp.set_pipeline(&self.shared.snow_scene_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_bind_group(1, &self.light_field.field_snow_bgs[active_light_idx], &[]);
-                rp.set_index_buffer(self.shared.quad_ibuf.slice(..), wgpu::IndexFormat::Uint16);
-                rp.set_vertex_buffer(0, self.snow_buf.slice(..));
-                rp.draw_indexed(0..6, 0, snow_slices.pre_scene_start..snow_slices.pre_scene_end);
+                if let Some(pipe) = self.shared.snow_scene_pipeline_ready() {
+                    rp.set_pipeline(pipe);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_bind_group(1, &self.light_field.field_snow_bgs[active_light_idx], &[]);
+                    rp.set_index_buffer(self.shared.quad_ibuf.slice(..), wgpu::IndexFormat::Uint16);
+                    rp.set_vertex_buffer(0, self.snow_buf.slice(..));
+                    rp.draw_indexed(0..6, 0, snow_slices.pre_scene_start..snow_slices.pre_scene_end);
+                }
             }
             if settings.tree_enabled {
-                rp.set_pipeline(&self.shared.tree_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_bind_group(1, &self.tree_bg, &[]);
-                rp.set_bind_group(2, &self.light_field.field_snow_bgs[active_light_idx], &[]);
-                rp.draw(0..6, 0..1);
+                if let Some(pipe) = self.shared.tree_pipeline_ready() {
+                    rp.set_pipeline(pipe);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_bind_group(1, &self.tree_bg, &[]);
+                    rp.set_bind_group(2, &self.light_field.field_snow_bgs[active_light_idx], &[]);
+                    rp.draw(0..6, 0..1);
+                }
             }
             if settings.accumulate {
-                rp.set_pipeline(&self.shared.drifts_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_bind_group(1, &self.bins_bg, &[]);
-                rp.set_bind_group(2, &self.light_field.field_snow_bgs[active_light_idx], &[]);
-                let cw = self.config.width.max(1);
-                let ch = self.config.height.max(1);
-                let sx0 = (drift_bounds[0].floor().max(0.0) as u32).min(cw.saturating_sub(1));
-                let sx1 = (drift_bounds[2].ceil().max(0.0) as u32).clamp(sx0 + 1, cw);
-                let floor_y = (drift_bounds[3].ceil().max(1.0) as u32).min(ch);
-                let sy0 = floor_y.saturating_sub(136);
-                let sy1 = (floor_y + 4).min(ch);
-                let sw = sx1.saturating_sub(sx0).max(1);
-                let sh = sy1.saturating_sub(sy0).max(1);
-                rp.set_scissor_rect(sx0, sy0, sw, sh);
-                rp.draw(0..3, 0..1);
-                rp.set_scissor_rect(0, 0, cw, ch);
+                if let Some(pipe) = self.shared.drifts_pipeline_ready() {
+                    rp.set_pipeline(pipe);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_bind_group(1, &self.bins_bg, &[]);
+                    rp.set_bind_group(2, &self.light_field.field_snow_bgs[active_light_idx], &[]);
+                    let cw = self.config.width.max(1);
+                    let ch = self.config.height.max(1);
+                    let sx0 = (drift_bounds[0].floor().max(0.0) as u32).min(cw.saturating_sub(1));
+                    let sx1 = (drift_bounds[2].ceil().max(0.0) as u32).clamp(sx0 + 1, cw);
+                    let floor_y = (drift_bounds[3].ceil().max(1.0) as u32).min(ch);
+                    let sy0 = floor_y.saturating_sub(136);
+                    let sy1 = (floor_y + 4).min(ch);
+                    let sw = sx1.saturating_sub(sx0).max(1);
+                    let sh = sy1.saturating_sub(sy0).max(1);
+                    rp.set_scissor_rect(sx0, sy0, sw, sh);
+                    rp.draw(0..3, 0..1);
+                    rp.set_scissor_rect(0, 0, cw, ch);
+                }
             }
             if settings.snow_window_ledges && ledge_render_count > 0 {
-                rp.set_pipeline(&self.shared.window_drifts_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_bind_group(1, &self.ledge_bins_bg, &[]);
-                rp.set_bind_group(2, &self.light_field.field_snow_bgs[active_light_idx], &[]);
-                rp.draw(0..6, 0..ledge_render_count);
+                if let Some(pipe) = self.shared.window_drifts_pipeline_ready() {
+                    rp.set_pipeline(pipe);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_bind_group(1, &self.ledge_bins_bg, &[]);
+                    rp.set_bind_group(2, &self.light_field.field_snow_bgs[active_light_idx], &[]);
+                    rp.draw(0..6, 0..ledge_render_count);
+                }
             }
             if self.wire_count > 0 {
-                rp.set_pipeline(&self.shared.wire_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_bind_group(1, &self.glow_read_bg, &[]);
-                rp.set_vertex_buffer(0, self.wire_buf.slice(..));
-                rp.draw(0..self.wire_count, 0..1);
+                if let Some(gp) = self.shared.garland_pipes_ready() {
+                    rp.set_pipeline(&gp.wire_pipeline);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_bind_group(1, &self.glow_read_bg, &[]);
+                    rp.set_vertex_buffer(0, self.wire_buf.slice(..));
+                    rp.draw(0..self.wire_count, 0..1);
+                }
             }
             if !self.bulb_inst_scratch.is_empty() {
-                rp.set_pipeline(&self.shared.bulb_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_vertex_buffer(0, self.bulb_buf.slice(..));
-                rp.draw(0..6, 0..(self.bulb_inst_scratch.len() as u32));
+                if let Some(gp) = self.shared.garland_pipes_ready() {
+                    rp.set_pipeline(&gp.bulb_pipeline);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_vertex_buffer(0, self.bulb_buf.slice(..));
+                    rp.draw(0..6, 0..(self.bulb_inst_scratch.len() as u32));
+                }
             }
             if snow_slices.post_scene_end > snow_slices.post_scene_start
                 || snow_slices.cascade_behind_glass
             {
-                rp.set_pipeline(&self.shared.snow_scene_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_bind_group(1, &self.light_field.field_snow_bgs[active_light_idx], &[]);
-                rp.set_index_buffer(self.shared.quad_ibuf.slice(..), wgpu::IndexFormat::Uint16);
-                rp.set_vertex_buffer(0, self.snow_buf.slice(..));
-                if snow_slices.post_scene_end > snow_slices.post_scene_start {
-                    rp.draw_indexed(
-                        0..6,
-                        0,
-                        snow_slices.post_scene_start..snow_slices.post_scene_end,
-                    );
-                }
-                if snow_slices.cascade_behind_glass {
-                    rp.draw_indexed(0..6, 0, (MAX_GPU_SNOW as u32)..(TOTAL_GPU_SNOW as u32));
+                if let Some(pipe) = self.shared.snow_scene_pipeline_ready() {
+                    rp.set_pipeline(pipe);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_bind_group(1, &self.light_field.field_snow_bgs[active_light_idx], &[]);
+                    rp.set_index_buffer(self.shared.quad_ibuf.slice(..), wgpu::IndexFormat::Uint16);
+                    rp.set_vertex_buffer(0, self.snow_buf.slice(..));
+                    if snow_slices.post_scene_end > snow_slices.post_scene_start {
+                        rp.draw_indexed(
+                            0..6,
+                            0,
+                            snow_slices.post_scene_start..snow_slices.post_scene_end,
+                        );
+                    }
+                    if snow_slices.cascade_behind_glass {
+                        rp.draw_indexed(0..6, 0, (MAX_GPU_SNOW as u32)..(TOTAL_GPU_SNOW as u32));
+                    }
                 }
             }
         }
 
         // Pass 2B: Dual-Kawase backdrop blur pyramid (Desktop + Scene + Glow) when fog or frost blur is active
-        let blur_active = frost_u != 0 && desktop_ready && needs_backdrop_blur(settings);
+        let blur_active = frost_u != 0
+            && desktop_ready
+            && needs_backdrop_blur(settings)
+            && self.shared.kawase_pipes_ready().is_some();
         if blur_active {
-            run_blur_pyramid(
-                &mut encoder,
-                &self.blur_pyramid,
-                &self.uniform_bg,
-                &self.comp_bg,
-                &self.shared.kawase_seed_pipeline,
-                &self.shared.kawase_down_pipeline,
-                &self.shared.kawase_up_pipeline,
-            );
+            if let Some(kp) = self.shared.kawase_pipes_ready() {
+                run_blur_pyramid(
+                    &mut encoder,
+                    &self.blur_pyramid,
+                    &self.uniform_bg,
+                    &self.comp_bg,
+                    &kp.seed_pipeline,
+                    &kp.down_pipeline,
+                    &kp.up_pipeline,
+                );
+            }
         }
 
-        if frost_u != 0 {
+        let frost_noise_ready = if frost_u != 0 {
             self.frost_noise.bake_if_stale(
                 &mut encoder,
                 &self.shared,
@@ -3806,8 +4537,10 @@ impl OverlayGpu {
                 settings.frost_crystal_detail,
                 settings.frost_crystal_scale,
                 settings.frost_pattern as u32,
-            );
-        }
+            )
+        } else {
+            false
+        };
 
         // Pass 3: Final Overlay Composite -> swapchain (PreMultiplied alpha over Windows DWM)
         {
@@ -3829,31 +4562,37 @@ impl OverlayGpu {
             });
 
             // 3A. Lit Scene + subtle bulb halo
-            rp.set_pipeline(&self.shared.composite_pipeline);
-            rp.set_bind_group(0, &self.uniform_bg, &[]);
-            rp.set_bind_group(1, &self.comp_bg, &[]);
-            rp.draw(0..3, 0..1);
+            if let Some(pipe) = self.shared.composite_pipeline_ready() {
+                rp.set_pipeline(pipe);
+                rp.set_bind_group(0, &self.uniform_bg, &[]);
+                rp.set_bind_group(1, &self.comp_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
 
             // 3B. Frosted Glass / Condensation Blur & Refraction on window pane
-            if frost_u != 0 {
-                rp.set_pipeline(&self.shared.frost_render_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_bind_group(1, &self.frost_render_bgs[active_frost_idx], &[]);
-                rp.draw(0..3, 0..1);
+            if frost_u != 0 && frost_noise_ready {
+                if let Some(pipe) = self.shared.frost_render_pipeline_ready() {
+                    rp.set_pipeline(pipe);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_bind_group(1, &self.frost_render_bgs[active_frost_idx], &[]);
+                    rp.draw(0..3, 0..1);
+                }
             }
 
             // 3C. In-front-of-glass snow layers + cascading window snow in painter depth order
             if snow_slices.front_end > snow_slices.front_start || snow_slices.cascade_in_front {
-                rp.set_pipeline(&self.shared.snow_overlay_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_bind_group(1, &self.light_field.field_snow_bgs[active_light_idx], &[]);
-                rp.set_index_buffer(self.shared.quad_ibuf.slice(..), wgpu::IndexFormat::Uint16);
-                rp.set_vertex_buffer(0, self.snow_buf.slice(..));
-                if snow_slices.front_end > snow_slices.front_start {
-                    rp.draw_indexed(0..6, 0, snow_slices.front_start..snow_slices.front_end);
-                }
-                if snow_slices.cascade_in_front {
-                    rp.draw_indexed(0..6, 0, (MAX_GPU_SNOW as u32)..(TOTAL_GPU_SNOW as u32));
+                if let Some(pipe) = self.shared.snow_overlay_pipeline_ready() {
+                    rp.set_pipeline(pipe);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_bind_group(1, &self.light_field.field_snow_bgs[active_light_idx], &[]);
+                    rp.set_index_buffer(self.shared.quad_ibuf.slice(..), wgpu::IndexFormat::Uint16);
+                    rp.set_vertex_buffer(0, self.snow_buf.slice(..));
+                    if snow_slices.front_end > snow_slices.front_start {
+                        rp.draw_indexed(0..6, 0, snow_slices.front_start..snow_slices.front_end);
+                    }
+                    if snow_slices.cascade_in_front {
+                        rp.draw_indexed(0..6, 0, (MAX_GPU_SNOW as u32)..(TOTAL_GPU_SNOW as u32));
+                    }
                 }
             }
         }

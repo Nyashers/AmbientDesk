@@ -419,10 +419,13 @@ impl Simulation {
         self.height = height.max(1.0);
         self.work_rect = [0.0, 0.0, self.width, self.height];
         self.bins_count = ((self.width / self.bin_width).ceil() as usize).max(4);
+        let had_ledge = self.ledges.iter().any(|s| s.active || s.slot_state != 0);
         for slot in &mut self.ledges {
             *slot = TrackedLedge::default();
         }
-        self.clear_ledges_pending = true;
+        if had_ledge || settings.snow_window_ledges {
+            self.clear_ledges_pending = true;
+        }
         self.rebuild_garland(settings);
     }
 

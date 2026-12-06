@@ -1067,6 +1067,60 @@ pub fn import_settings_file(path: &std::path::Path) -> Result<Settings, String> 
 }
 
 impl Settings {
+    /// Brand-new launch state when no config exists on disk yet: all visual effects and desktop
+    /// capture start OFF so the settings window opens immediately even on low-end 2C/4GB laptops,
+    /// letting the user pick a starter mode or enable layers one by one.
+    pub fn clean_first_launch() -> Self {
+        Self {
+            snow_enabled: false,
+            garland_enabled: false,
+            frost_mode: FrostMode::Off,
+            tree_enabled: false,
+            accumulate: false,
+            snow_window_ledges: false,
+            desktop_blend_enabled: false,
+            welcome_dismissed: false,
+            ..Self::default()
+        }
+    }
+
+    /// Applies the full cozy winter atmosphere while preserving local UI theme, hotkeys, and
+    /// monitor layout.
+    pub fn apply_standard_preset(&mut self) {
+        let def = Self::default();
+        self.snow_enabled = true;
+        self.snow_amount = def.snow_amount;
+        self.garland_enabled = true;
+        self.frost_mode = def.frost_mode;
+        self.tree_enabled = true;
+        self.accumulate = true;
+        self.snow_window_ledges = true;
+        self.desktop_blend_enabled = true;
+        self.render_quality = RenderQuality::Balanced;
+        self.physics_detail = PhysicsDetail::Detailed;
+        self.target_fps = 60;
+        self.welcome_dismissed = true;
+    }
+
+    /// Applies a lightweight low-overhead configuration tuned for integrated low-power GPUs
+    /// (e.g. Intel UHD 600 / Celeron / 4 GB RAM): 30 FPS, Performance 1/4 buffers, simple physics,
+    /// moderate snow, and no desktop capture or frost blur.
+    pub fn apply_low_end_preset(&mut self) {
+        self.snow_enabled = true;
+        self.snow_amount = 450;
+        self.garland_enabled = false;
+        self.frost_mode = FrostMode::Off;
+        self.tree_enabled = false;
+        self.accumulate = false;
+        self.snow_window_ledges = false;
+        self.desktop_blend_enabled = false;
+        self.audio_react_enabled = false;
+        self.render_quality = RenderQuality::Performance;
+        self.physics_detail = PhysicsDetail::Standard;
+        self.target_fps = 30;
+        self.welcome_dismissed = true;
+    }
+
     /// Clamps numbers read from disk to the ranges the sliders allow: config and profile
     /// files get edited by hand and shared, and the renderer trusts these values.
     pub fn sanitize(&mut self) {
@@ -1270,7 +1324,7 @@ fn load_settings_from(path: &std::path::Path) -> (Settings, Option<String>) {
     let parsed = match fs::read_to_string(path) {
         Ok(raw) => parse_settings_json(&raw),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return (Settings::default(), None);
+            return (Settings::clean_first_launch(), None);
         }
         Err(e) => Err(e.to_string()),
     };
@@ -1390,8 +1444,32 @@ mod tests {
         assert!(!path.exists());
         assert!(dir.join("config.bad.json").exists());
 
-        let (_, no_file_notice) = load_settings_from(&path);
+        let (fresh, no_file_notice) = load_settings_from(&path);
         assert!(no_file_notice.is_none());
+        assert!(!fresh.snow_enabled);
+        assert!(!fresh.garland_enabled);
+        assert_eq!(fresh.frost_mode, FrostMode::Off);
+        assert!(!fresh.tree_enabled);
+        assert!(!fresh.desktop_blend_enabled);
+        assert!(!fresh.welcome_dismissed);
+
+        let mut low = fresh.clone();
+        low.apply_low_end_preset();
+        assert!(low.snow_enabled);
+        assert_eq!(low.snow_amount, 450);
+        assert_eq!(low.target_fps, 30);
+        assert_eq!(low.render_quality, RenderQuality::Performance);
+        assert_eq!(low.physics_detail, PhysicsDetail::Standard);
+        assert!(!low.desktop_blend_enabled);
+        assert!(low.welcome_dismissed);
+
+        let mut std_s = fresh;
+        std_s.apply_standard_preset();
+        assert!(std_s.snow_enabled);
+        assert!(std_s.garland_enabled);
+        assert_eq!(std_s.frost_mode, FrostMode::Both);
+        assert!(std_s.desktop_blend_enabled);
+        assert!(std_s.welcome_dismissed);
         let _ = fs::remove_dir_all(&dir);
     }
 

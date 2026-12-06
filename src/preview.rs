@@ -1037,10 +1037,13 @@ impl PreviewGpu {
             (scaled.frost_drips_amount * 20.0).round() as i32,
             frost_u,
         );
-        if self.frost_needs_init {
+        if self.frost_needs_init && frost_u != 0 {
             fa = FrostAction::RefreezeAll;
             self.frost_needs_init = false;
-        } else if !state.has_manual_wipe && fa == FrostAction::None && self.last_drips_key != drips_key
+        } else if !state.has_manual_wipe
+            && frost_u != 0
+            && fa == FrostAction::None
+            && self.last_drips_key != drips_key
         {
             fa = FrostAction::RefreezeAll;
         }
@@ -1105,49 +1108,69 @@ impl PreviewGpu {
             queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms_final));
         }
 
+        let _all_pv_pipes_ready = overlay
+            .shared
+            .ensure_needed_pipelines(&scaled, false, false, true);
+
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("pv_encoder"),
         });
 
+        let pv_pipes_opt = overlay.preview_pipes_ready();
+
         // 1. Sandbox backdrop -> bg_tex
-        run_fullscreen_pass(
-            &mut encoder,
-            "pv_bg_pass",
-            &self.bg_view,
-            &overlay.preview_pipes.preview_bg_pipeline,
-            &self.uniform_bg,
-            None,
-        );
+        if let Some(pv_pipes) = pv_pipes_opt {
+            run_fullscreen_pass(
+                &mut encoder,
+                "pv_bg_pass",
+                &self.bg_view,
+                &pv_pipes.preview_bg_pipeline,
+                &self.uniform_bg,
+                None,
+            );
+        }
 
         // 2. Frost wipe / drops mask simulation
         if need_drop_carve {
-            let mut reset_u = uniforms_final;
-            reset_u.u9_u[2] = FrostAction::RefreezeAll as u32;
-            queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&reset_u));
-            let mut reset_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("pv_frost_reset_enc"),
-            });
-            run_frost_sim_step(
-                &mut reset_enc,
-                &self.frost_views,
-                &self.frost_mask_bgs,
-                &mut self.frost_ping,
-                &overlay.frost_sim_pipeline,
-                &self.uniform_bg,
-                true,
-            );
-            queue.submit(std::iter::once(reset_enc.finish()));
-            queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms_final));
+            if let Some(sim_pipe) = overlay.frost_sim_pipeline_ready() {
+                let mut reset_u = uniforms_final;
+                reset_u.u9_u[2] = FrostAction::RefreezeAll as u32;
+                queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&reset_u));
+                let mut reset_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("pv_frost_reset_enc"),
+                });
+                run_frost_sim_step(
+                    &mut reset_enc,
+                    &self.frost_views,
+                    &self.frost_mask_bgs,
+                    &mut self.frost_ping,
+                    sim_pipe,
+                    &self.uniform_bg,
+                    true,
+                );
+                queue.submit(std::iter::once(reset_enc.finish()));
+                queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms_final));
+            }
         }
-        let active_frost_idx = run_frost_sim_step(
-            &mut encoder,
-            &self.frost_views,
-            &self.frost_mask_bgs,
-            &mut self.frost_ping,
-            &overlay.frost_sim_pipeline,
-            &self.uniform_bg,
-            (!state.paused && frost_u != 0) || fa != FrostAction::None || stage_wipe,
-        );
+        let run_pv_frost_sim =
+            (!state.paused && frost_u != 0) || fa != FrostAction::None || (frost_u != 0 && stage_wipe);
+        let active_frost_idx = if run_pv_frost_sim {
+            if let Some(sim_pipe) = overlay.frost_sim_pipeline_ready() {
+                run_frost_sim_step(
+                    &mut encoder,
+                    &self.frost_views,
+                    &self.frost_mask_bgs,
+                    &mut self.frost_ping,
+                    sim_pipe,
+                    &self.uniform_bg,
+                    true,
+                )
+            } else {
+                self.frost_ping
+            }
+        } else {
+            self.frost_ping
+        };
 
         // 3. Garland additive glow -> glow_tex
         {
@@ -1168,21 +1191,27 @@ impl PreviewGpu {
                 multiview_mask: None,
             });
             if !self.bulb_inst_scratch.is_empty() {
-                rp.set_pipeline(&overlay.glow_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_vertex_buffer(0, self.bulb_buf.slice(..));
-                rp.draw(0..6, 0..(self.bulb_inst_scratch.len() as u32));
+                if let Some(gp) = overlay.garland_pipes_ready() {
+                    rp.set_pipeline(&gp.glow_pipeline);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_vertex_buffer(0, self.bulb_buf.slice(..));
+                    rp.draw(0..6, 0..(self.bulb_inst_scratch.len() as u32));
+                }
             }
         }
 
         // 3B. Volumetric LightField -> light_field
-        let active_light_idx = self.light_field.update(
-            &mut encoder,
-            &self.uniform_bg,
-            &overlay.light_extract_pipeline,
-            &overlay.light_down_pipeline,
-            &overlay.light_combine_pipeline,
-        );
+        let active_light_idx = if let Some(light_pipes) = overlay.light_pipes_ready() {
+            self.light_field.update(
+                &mut encoder,
+                &self.uniform_bg,
+                &light_pipes.extract_pipeline,
+                &light_pipes.down_pipeline,
+                &light_pipes.combine_pipeline,
+            )
+        } else {
+            self.light_field.ping
+        };
 
         // 3C. Real GPU snow compute physics & drifts simulation
         let sim_step = self.sim_arena.step(
@@ -1203,8 +1232,8 @@ impl PreviewGpu {
 
         let snow_slices = snow_glass_slices(
             layer_counts,
-            scaled.snow_enabled,
-            cascade_any,
+            scaled.snow_enabled && overlay.snow_step_pipeline_ready().is_some(),
+            cascade_any && overlay.snow_step_pipeline_ready().is_some(),
             scaled.snow_glass_layer,
         );
 
@@ -1227,90 +1256,106 @@ impl PreviewGpu {
                 multiview_mask: None,
             });
             if snow_slices.pre_scene_end > snow_slices.pre_scene_start {
-                rp.set_pipeline(&overlay.snow_scene_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_bind_group(1, &self.light_field.field_snow_bgs[active_light_idx], &[]);
-                rp.set_index_buffer(overlay.quad_ibuf.slice(..), wgpu::IndexFormat::Uint16);
-                rp.set_vertex_buffer(0, self.snow_buf.slice(..));
-                rp.draw_indexed(0..6, 0, snow_slices.pre_scene_start..snow_slices.pre_scene_end);
+                if let Some(pipe) = overlay.snow_scene_pipeline_ready() {
+                    rp.set_pipeline(pipe);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_bind_group(1, &self.light_field.field_snow_bgs[active_light_idx], &[]);
+                    rp.set_index_buffer(overlay.quad_ibuf.slice(..), wgpu::IndexFormat::Uint16);
+                    rp.set_vertex_buffer(0, self.snow_buf.slice(..));
+                    rp.draw_indexed(0..6, 0, snow_slices.pre_scene_start..snow_slices.pre_scene_end);
+                }
             }
             if scaled.tree_enabled {
-                rp.set_pipeline(&overlay.tree_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_bind_group(1, &overlay.tree_bg, &[]);
-                rp.set_bind_group(2, &self.light_field.field_snow_bgs[active_light_idx], &[]);
-                rp.draw(0..6, 0..1);
+                if let Some(pipe) = overlay.tree_pipeline_ready() {
+                    rp.set_pipeline(pipe);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_bind_group(1, &overlay.tree_bg, &[]);
+                    rp.set_bind_group(2, &self.light_field.field_snow_bgs[active_light_idx], &[]);
+                    rp.draw(0..6, 0..1);
+                }
             }
             if scaled.accumulate {
-                rp.set_pipeline(&overlay.drifts_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_bind_group(1, &self.bins_bg, &[]);
-                rp.set_bind_group(2, &self.light_field.field_snow_bgs[active_light_idx], &[]);
-                let strip_h = 136u32.min(stage_h);
-                let strip_y = stage_h.saturating_sub(strip_h);
-                rp.set_scissor_rect(0, strip_y, stage_w, strip_h.max(1));
-                rp.draw(0..3, 0..1);
-                rp.set_scissor_rect(0, 0, stage_w, stage_h);
+                if let Some(pipe) = overlay.drifts_pipeline_ready() {
+                    rp.set_pipeline(pipe);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_bind_group(1, &self.bins_bg, &[]);
+                    rp.set_bind_group(2, &self.light_field.field_snow_bgs[active_light_idx], &[]);
+                    let strip_h = 136u32.min(stage_h);
+                    let strip_y = stage_h.saturating_sub(strip_h);
+                    rp.set_scissor_rect(0, strip_y, stage_w, strip_h.max(1));
+                    rp.draw(0..3, 0..1);
+                    rp.set_scissor_rect(0, 0, stage_w, stage_h);
+                }
             }
             if ledges_enabled && ledge_render_count > 0 {
-                rp.set_pipeline(&overlay.window_drifts_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_bind_group(1, &self.ledge_bins_bg, &[]);
-                rp.set_bind_group(2, &self.light_field.field_snow_bgs[active_light_idx], &[]);
-                rp.draw(0..6, 0..ledge_render_count);
+                if let Some(pipe) = overlay.window_drifts_pipeline_ready() {
+                    rp.set_pipeline(pipe);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_bind_group(1, &self.ledge_bins_bg, &[]);
+                    rp.set_bind_group(2, &self.light_field.field_snow_bgs[active_light_idx], &[]);
+                    rp.draw(0..6, 0..ledge_render_count);
+                }
             }
             if self.wire_count > 0 {
-                rp.set_pipeline(&overlay.wire_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_bind_group(1, &self.glow_read_bg, &[]);
-                rp.set_vertex_buffer(0, self.wire_buf.slice(..));
-                rp.draw(0..self.wire_count, 0..1);
+                if let Some(gp) = overlay.garland_pipes_ready() {
+                    rp.set_pipeline(&gp.wire_pipeline);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_bind_group(1, &self.glow_read_bg, &[]);
+                    rp.set_vertex_buffer(0, self.wire_buf.slice(..));
+                    rp.draw(0..self.wire_count, 0..1);
+                }
             }
             if !self.bulb_inst_scratch.is_empty() {
-                rp.set_pipeline(&overlay.bulb_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_vertex_buffer(0, self.bulb_buf.slice(..));
-                rp.draw(0..6, 0..(self.bulb_inst_scratch.len() as u32));
+                if let Some(gp) = overlay.garland_pipes_ready() {
+                    rp.set_pipeline(&gp.bulb_pipeline);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_vertex_buffer(0, self.bulb_buf.slice(..));
+                    rp.draw(0..6, 0..(self.bulb_inst_scratch.len() as u32));
+                }
             }
             if snow_slices.post_scene_end > snow_slices.post_scene_start
                 || snow_slices.cascade_behind_glass
             {
-                rp.set_pipeline(&overlay.snow_scene_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_bind_group(1, &self.light_field.field_snow_bgs[active_light_idx], &[]);
-                rp.set_index_buffer(overlay.quad_ibuf.slice(..), wgpu::IndexFormat::Uint16);
-                rp.set_vertex_buffer(0, self.snow_buf.slice(..));
-                if snow_slices.post_scene_end > snow_slices.post_scene_start {
-                    rp.draw_indexed(
-                        0..6,
-                        0,
-                        snow_slices.post_scene_start..snow_slices.post_scene_end,
-                    );
-                }
-                if snow_slices.cascade_behind_glass {
-                    rp.draw_indexed(
-                        0..6,
-                        0,
-                        (crate::sim::MAX_GPU_SNOW as u32)..(TOTAL_GPU_SNOW as u32),
-                    );
+                if let Some(pipe) = overlay.snow_scene_pipeline_ready() {
+                    rp.set_pipeline(pipe);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_bind_group(1, &self.light_field.field_snow_bgs[active_light_idx], &[]);
+                    rp.set_index_buffer(overlay.quad_ibuf.slice(..), wgpu::IndexFormat::Uint16);
+                    rp.set_vertex_buffer(0, self.snow_buf.slice(..));
+                    if snow_slices.post_scene_end > snow_slices.post_scene_start {
+                        rp.draw_indexed(
+                            0..6,
+                            0,
+                            snow_slices.post_scene_start..snow_slices.post_scene_end,
+                        );
+                    }
+                    if snow_slices.cascade_behind_glass {
+                        rp.draw_indexed(
+                            0..6,
+                            0,
+                            (crate::sim::MAX_GPU_SNOW as u32)..(TOTAL_GPU_SNOW as u32),
+                        );
+                    }
                 }
             }
         }
 
         // 5. Dual-Kawase blur pyramid
         if frost_u != 0 && desktop_ready && needs_backdrop_blur(&scaled) {
-            run_blur_pyramid(
-                &mut encoder,
-                &self.blur_pyramid,
-                &self.uniform_bg,
-                &self.comp_bg,
-                &overlay.kawase_seed_pipeline,
-                &overlay.kawase_down_pipeline,
-                &overlay.kawase_up_pipeline,
-            );
+            if let Some(kp) = overlay.kawase_pipes_ready() {
+                run_blur_pyramid(
+                    &mut encoder,
+                    &self.blur_pyramid,
+                    &self.uniform_bg,
+                    &self.comp_bg,
+                    &kp.seed_pipeline,
+                    &kp.down_pipeline,
+                    &kp.up_pipeline,
+                );
+            }
         }
 
-        if frost_u != 0 {
+        let frost_noise_ready = if frost_u != 0 {
             self.frost_noise.bake_if_stale(
                 &mut encoder,
                 overlay,
@@ -1318,8 +1363,10 @@ impl PreviewGpu {
                 scaled.frost_crystal_detail,
                 scaled.frost_crystal_scale,
                 scaled.frost_pattern as u32,
-            );
-        }
+            )
+        } else {
+            false
+        };
 
         // 6. Composite full stage into offscreen comp_tex (so 2.5x Loupe zooms everything crisply)
         {
@@ -1340,38 +1387,44 @@ impl PreviewGpu {
                 multiview_mask: None,
             });
 
-            rp.set_pipeline(&overlay.preview_pipes.preview_blit_pipeline);
-            rp.set_bind_group(0, &self.uniform_bg, &[]);
-            rp.set_bind_group(1, &self.bg_tex_bg, &[]);
-            rp.draw(0..3, 0..1);
-
-            rp.set_pipeline(&overlay.preview_pipes.composite_premul_pipeline);
-            rp.set_bind_group(0, &self.uniform_bg, &[]);
-            rp.set_bind_group(1, &self.comp_bg, &[]);
-            rp.draw(0..3, 0..1);
-
-            if frost_u != 0 {
-                rp.set_pipeline(&overlay.frost_render_pipeline);
+            if let Some(pv_pipes) = pv_pipes_opt {
+                rp.set_pipeline(&pv_pipes.preview_blit_pipeline);
                 rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_bind_group(1, &self.frost_render_bgs[active_frost_idx], &[]);
+                rp.set_bind_group(1, &self.bg_tex_bg, &[]);
+                rp.draw(0..3, 0..1);
+
+                rp.set_pipeline(&pv_pipes.composite_premul_pipeline);
+                rp.set_bind_group(0, &self.uniform_bg, &[]);
+                rp.set_bind_group(1, &self.comp_bg, &[]);
                 rp.draw(0..3, 0..1);
             }
 
-            if snow_slices.front_end > snow_slices.front_start || snow_slices.cascade_in_front {
-                rp.set_pipeline(&overlay.snow_overlay_pipeline);
-                rp.set_bind_group(0, &self.uniform_bg, &[]);
-                rp.set_bind_group(1, &self.light_field.field_snow_bgs[active_light_idx], &[]);
-                rp.set_index_buffer(overlay.quad_ibuf.slice(..), wgpu::IndexFormat::Uint16);
-                rp.set_vertex_buffer(0, self.snow_buf.slice(..));
-                if snow_slices.front_end > snow_slices.front_start {
-                    rp.draw_indexed(0..6, 0, snow_slices.front_start..snow_slices.front_end);
+            if frost_u != 0 && frost_noise_ready {
+                if let Some(pipe) = overlay.frost_render_pipeline_ready() {
+                    rp.set_pipeline(pipe);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_bind_group(1, &self.frost_render_bgs[active_frost_idx], &[]);
+                    rp.draw(0..3, 0..1);
                 }
-                if snow_slices.cascade_in_front {
-                    rp.draw_indexed(
-                        0..6,
-                        0,
-                        (crate::sim::MAX_GPU_SNOW as u32)..(TOTAL_GPU_SNOW as u32),
-                    );
+            }
+
+            if snow_slices.front_end > snow_slices.front_start || snow_slices.cascade_in_front {
+                if let Some(pipe) = overlay.snow_overlay_pipeline_ready() {
+                    rp.set_pipeline(pipe);
+                    rp.set_bind_group(0, &self.uniform_bg, &[]);
+                    rp.set_bind_group(1, &self.light_field.field_snow_bgs[active_light_idx], &[]);
+                    rp.set_index_buffer(overlay.quad_ibuf.slice(..), wgpu::IndexFormat::Uint16);
+                    rp.set_vertex_buffer(0, self.snow_buf.slice(..));
+                    if snow_slices.front_end > snow_slices.front_start {
+                        rp.draw_indexed(0..6, 0, snow_slices.front_start..snow_slices.front_end);
+                    }
+                    if snow_slices.cascade_in_front {
+                        rp.draw_indexed(
+                            0..6,
+                            0,
+                            (crate::sim::MAX_GPU_SNOW as u32)..(TOTAL_GPU_SNOW as u32),
+                        );
+                    }
                 }
             }
         }
@@ -1503,10 +1556,12 @@ impl PreviewGpu {
                 0.0,
                 1.0,
             );
-            rp.set_pipeline(&overlay.preview_pipes.preview_present_pipeline);
-            rp.set_bind_group(0, &self.uniform_bg, &[]);
-            rp.set_bind_group(1, &self.comp_tex_bg, &[]);
-            rp.draw(0..3, 0..1);
+            if let Some(pv_pipes) = overlay.preview_pipes_ready() {
+                rp.set_pipeline(&pv_pipes.preview_present_pipeline);
+                rp.set_bind_group(0, &self.uniform_bg, &[]);
+                rp.set_bind_group(1, &self.comp_tex_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
         }
 
         {

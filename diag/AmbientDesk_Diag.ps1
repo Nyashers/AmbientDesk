@@ -1,7 +1,7 @@
 ﻿param(
     [string]$ExePath = '',
     [int]$StageSeconds = 5,
-    [int]$TimeoutSeconds = 35
+    [int]$TimeoutSeconds = 65
 )
 
 $ErrorActionPreference = 'Continue'
@@ -31,7 +31,7 @@ function Add-Line([string]$s = '') {
 
 $startWall = Get-Date
 Add-Line '============================================================'
-Add-Line ('AmbientDesk Diagnostic Report — ' + $startWall.ToString('yyyy-MM-dd HH:mm:ss'))
+Add-Line ('AmbientDesk Diagnostic Report - ' + $startWall.ToString('yyyy-MM-dd HH:mm:ss'))
 Add-Line '============================================================'
 
 # 1. OS & Hardware info
@@ -45,7 +45,7 @@ Add-Line ''
 Add-Line '[1. SYSTEM & HARDWARE]'
 Add-Line ("OS       : " + ($os.Caption) + " (" + $dispVer + ", Build " + $buildNum + ", " + $os.OSArchitecture + ")")
 if ($buildNum -gt 0 -and $buildNum -lt 19041) {
-    Add-Line 'OS_WARN  : Windows 10 build < 19041 (2004) — WDA_EXCLUDEFROMCAPTURE недоступен, стекло уйдёт в безопасный режим!'
+    Add-Line 'OS_WARN  : Windows 10 build < 19041 (2004) - WDA_EXCLUDEFROMCAPTURE недоступен, стекло уйдет в безопасный режим!'
 }
 $cpus = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue
 foreach ($c in $cpus) {
@@ -90,27 +90,19 @@ function Parse-KeyValues([string]$path) {
 function Run-DiagStage {
     param(
         [string]$Label,
-        [string]$Quality,
-        [int]$Snow,
+        [string[]]$ExtraArgs,
         [int]$Sec,
         [int]$MaxWaitSec
     )
-    $tmp = Join-Path $env:TEMP ("ambientdesk_diag_" + $Quality + "_" + $PID)
+    $tmp = Join-Path $env:TEMP ("ambientdesk_diag_" + $Label + "_" + $PID)
     if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
     $logFile = Join-Path $tmp 'verify.log'
-    $errFile = Join-Path $tmp 'stderr.txt'
-    $outFile = Join-Path $tmp 'stdout.txt'
 
-    $args = @(
-        '--verify-seconds', [string]$Sec,
-        '--verify-quality', $Quality,
-        '--verify-snow', [string]$Snow,
-        '--verify-log', $logFile
-    )
+    $args = @('--verify-seconds', [string]$Sec) + $ExtraArgs + @('--verify-log', $logFile)
 
     Add-Line ''
-    Add-Line ("[2. STAGE: $Label (quality=$Quality, snow=$Snow, ${Sec}s, timeout=${MaxWaitSec}s)]")
+    Add-Line ("[2. STAGE: $Label ($($ExtraArgs -join ' '), ${Sec}s, timeout=${MaxWaitSec}s)]")
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $exe
     $psi.Arguments = ($args | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
@@ -135,7 +127,7 @@ function Run-DiagStage {
     if (-not $exited) {
         $hung = $true
         try { $proc.Kill() } catch {}
-        Add-Line ("RESULT   : HANG_TIMEOUT (> " + $MaxWaitSec + "s) — процесс принудительно завершён!")
+        Add-Line ("RESULT   : HANG_TIMEOUT (> " + $MaxWaitSec + "s) - процесс принудительно завершен!")
     } else {
         $exitCode = $proc.ExitCode
         Add-Line ("RESULT   : ExitCode=" + $exitCode + ", WallTime=" + $wallSec + "s")
@@ -158,14 +150,14 @@ function Run-DiagStage {
         Add-Line ("Capture  : status=" + $kv['desktop_cap_status'] + " | valid=" + $kv['desktop_cap_valid'] + " | wda_excluded=" + $kv['wda_excluded'])
         Add-Line ("Timings  : cpu_sim=" + $kv['cpu_sim_ms'] + "ms | cpu_cap=" + $kv['cpu_capture_ms'] + "ms | submit=" + $kv['cpu_render_submit_ms'] + "ms")
     } else {
-        Add-Line 'VerifyLog: (файл verify.log не был записан — приложение упало или зависло до завершения теста)'
+        Add-Line 'VerifyLog: (файл verify.log не был записан - приложение упало или зависло до завершения теста)'
     }
 
     if ($errText) {
         $errLines = @(($errText -split "`r?`n") | Where-Object { $_ -match '^\[verify\]|panic|error|ERROR|thread ' })
         if ($errLines.Count -gt 0) {
             Add-Line 'Trace    :'
-            foreach ($elLine in ($errLines | Select-Object -First 15)) {
+            foreach ($elLine in ($errLines | Select-Object -First 30)) {
                 Add-Line ('  ' + $elLine)
             }
         }
@@ -178,14 +170,16 @@ function Run-DiagStage {
         ExitCode = $exitCode
         Status = $kv['status']
         Fps = $fps
+        WallSec = $wallSec
         CapStatus = $kv['desktop_cap_status']
         PresentMode = $kv['ov_present_mode']
         Wda = $kv['wda_excluded']
     }
 }
 
-$rPerf = Run-DiagStage -Label 'Performance' -Quality 'performance' -Snow 800 -Sec $StageSeconds -MaxWaitSec $TimeoutSeconds
-$rBal  = Run-DiagStage -Label 'Balanced'    -Quality 'balanced'    -Snow 1500 -Sec $StageSeconds -MaxWaitSec $TimeoutSeconds
+$rClean = Run-DiagStage -Label 'CleanStart' -ExtraArgs @('--verify-clean-start') -Sec 3 -MaxWaitSec $TimeoutSeconds
+$rWeak  = Run-DiagStage -Label 'WeakPC'     -ExtraArgs @('--verify-low-end') -Sec $StageSeconds -MaxWaitSec $TimeoutSeconds
+$rBal   = Run-DiagStage -Label 'Balanced'   -ExtraArgs @('--verify-quality', 'balanced', '--verify-snow', '1500') -Sec $StageSeconds -MaxWaitSec $TimeoutSeconds
 
 # 3. Check crash.log (both portable and APPDATA)
 Add-Line ''
@@ -236,20 +230,20 @@ if ($sysEvents.Count -eq 0 -and $appEvents.Count -eq 0) {
 # 5. Summary Verdict
 Add-Line ''
 Add-Line '[5. SUMMARY VERDICT]'
-if ($rPerf.Hung -or $rBal.Hung) {
-    Add-Line 'VERDICT: ЗАВИСАНИЕ (HANG) — посмотрите блок Trace выше, на каком шаге [verify] остановился запуск.'
+if ($rClean.Hung -or $rWeak.Hung -or $rBal.Hung) {
+    Add-Line 'VERDICT: ЗАВИСАНИЕ (HANG) - посмотрите блок Trace выше, на каком шаге [verify] остановился запуск.'
 } elseif ($sysEvents.Count -gt 0) {
-    Add-Line 'VERDICT: СБОЙ ВИДЕОДРАЙВЕРА (TDR) — обновите драйвер GPU или пришлите этот отчёт.'
-} elseif ($rPerf.ExitCode -ne 0 -or $rPerf.Status -ne 'OK') {
-    Add-Line 'VERDICT: ОШИБКА ЗАПУСКА — смотрите ExitCode, Trace и crash.log выше.'
+    Add-Line 'VERDICT: СБОЙ ВИДЕОДРАЙВЕРА (TDR) - обновите драйвер GPU или пришлите этот отчет.'
+} elseif ($rClean.ExitCode -ne 0 -or $rClean.Status -ne 'OK' -or $rWeak.ExitCode -ne 0 -or $rWeak.Status -ne 'OK') {
+    Add-Line 'VERDICT: ОШИБКА ЗАПУСКА - смотрите ExitCode, Trace и crash.log выше.'
 } else {
-    Add-Line ("VERDICT: ЗАПУСТИЛОСЬ УСПЕШНО! Performance=" + $rPerf.Fps + " FPS, Balanced=" + $rBal.Fps + " FPS, Capture=" + $rPerf.CapStatus + ", Present=" + $rPerf.PresentMode)
-    if ($rPerf.Fps -lt 25) {
-        Add-Line 'ADVICE : Для этого ноута лучше ставить качество «Производительность», 30 FPS и 500-900 снежинок.'
+    Add-Line ("VERDICT: ЗАПУСТИЛОСЬ УСПЕШНО! CleanStart=" + $rClean.WallSec + "s, WeakPC=" + $rWeak.Fps + " FPS, Balanced=" + $rBal.Fps + " FPS, Capture=" + $rBal.CapStatus + ", Present=" + $rWeak.PresentMode)
+    if ($rBal.Fps -lt 25) {
+        Add-Line 'ADVICE : Для этого ноута используйте режим "Слабый ПК" (30 FPS, эконом 1/4, 450 снежинок, без захвата экрана и стекла).'
     } elseif ($rBal.Fps -lt 45) {
-        Add-Line 'ADVICE : Рекомендуемый режим для этого ноута — «Производительность» (60 FPS) или «Баланс» (30 FPS).'
+        Add-Line 'ADVICE : Рекомендуемый режим для этого ноута - "Слабый ПК" или "Эконом 1/4" (30-60 FPS).'
     } else {
-        Add-Line 'ADVICE : Ноут уверенно тянет «Баланс» в полном комфорте!'
+        Add-Line 'ADVICE : Ноут уверенно тянет "Баланс" в полном комфорте!'
     }
 }
 Add-Line ''

@@ -78,6 +78,8 @@ struct VerifyConfig {
     quality: Option<RenderQuality>,
     audio_demo: bool,
     ui_theme: Option<settings::UiTheme>,
+    clean_start: bool,
+    low_end: bool,
 }
 
 fn parse_verify_args() -> VerifyConfig {
@@ -94,6 +96,8 @@ fn parse_verify_args() -> VerifyConfig {
     let mut quality = None;
     let mut audio_demo = false;
     let mut ui_theme = None;
+    let mut clean_start = false;
+    let mut low_end = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--verify-seconds" {
@@ -133,6 +137,10 @@ fn parse_verify_args() -> VerifyConfig {
             desktop_only = true;
         } else if arg == "--verify-audio-demo" {
             audio_demo = true;
+        } else if arg == "--verify-clean-start" {
+            clean_start = true;
+        } else if arg == "--verify-low-end" {
+            low_end = true;
         } else if arg == "--verify-ui-theme" {
             ui_theme = match args.next().as_deref() {
                 Some("frost") => Some(settings::UiTheme::FrostNight),
@@ -173,6 +181,8 @@ fn parse_verify_args() -> VerifyConfig {
         quality,
         audio_demo,
         ui_theme,
+        clean_start,
+        low_end,
     }
 }
 
@@ -329,6 +339,7 @@ struct Runtime {
     frames_overlay: u64,
     frames_ui: u64,
     frames_preview: u64,
+    verify_steady_start: Option<Instant>,
     ui_dumped: bool,
 
     perf_sampler: ProcessPerfSampler,
@@ -505,6 +516,7 @@ impl App {
             sim.bins_count,
             self.settings.render_quality,
             mon0.capture_rect(),
+            self.verify.seconds.is_some(),
         );
         if self.verify.seconds.is_some() {
             eprintln!(
@@ -669,6 +681,7 @@ impl App {
             frames_overlay: 0,
             frames_ui: 0,
             frames_preview: 0,
+            verify_steady_start: None,
             ui_dumped: false,
             perf_sampler: ProcessPerfSampler::new(),
             vram_used_mb: None,
@@ -1281,7 +1294,15 @@ impl App {
         let Some(rt) = &self.rt else {
             return;
         };
-        let elapsed = rt.start_time.elapsed().as_secs_f32();
+        let elapsed = rt
+            .verify_steady_start
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or_else(|| rt.start_time.elapsed().as_secs_f32());
+        let measured_ov_frames = if rt.verify_steady_start.is_some() && rt.frames_overlay > 1 {
+            rt.frames_overlay - 1
+        } else {
+            rt.frames_overlay
+        };
         let (ui_cx, ui_cy) = match (rt.ui_window.outer_position(), rt.ui_window.outer_size()) {
             (Ok(pos), size) => (pos.x + (size.width as i32) / 2, pos.y + (size.height as i32) / 2),
             _ => ((rt.sim.width * 0.85) as i32, (rt.sim.height * 0.3) as i32),
@@ -1331,7 +1352,7 @@ impl App {
             self.settings.snow_window_ledges,
             active_ledges,
             active_drops,
-            rt.frames_overlay,
+            measured_ov_frames,
             rt.frames_ui,
             rt.frames_preview,
             rt.last_sim_ms,
@@ -2374,6 +2395,7 @@ impl ApplicationHandler<UserEvent> for App {
                         idle_freeze_progress: rt.idle_freeze_progress,
                         idle_freeze_test_active: rt.idle_freeze_test_mode,
                         update: &update_snap,
+                        compiling_shaders: rt.gpu.overlay.shared.compiling_status(),
                     };
                     let full_output = rt.egui_ctx.run_ui(raw_input, |ui| {
                         action = draw_settings_ui(
@@ -3113,13 +3135,25 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     }
 
-                    rt.frames_overlay += 1;
-                    if rt.frames_overlay == 1 && self.verify.seconds.is_some() {
-                        eprintln!("[verify] first overlay frame rendered");
+                    if !r_stats.compiling {
+                        rt.frames_overlay += 1;
+                        if rt.frames_overlay == 1 {
+                            rt.verify_steady_start = Some(Instant::now());
+                            if self.verify.seconds.is_some() {
+                                eprintln!("[verify] first overlay frame rendered");
+                            }
+                        } else if rt.frames_overlay == 2 {
+                            // Drop frame-1 lazy shader compile spike from steady-state submit timing.
+                            rt.last_gpu_submit_ms = r_stats.gpu_submit_ms;
+                        }
                     }
 
                     if let Some(limit) = self.verify.seconds {
-                        if elapsed >= limit {
+                        let steady_elapsed = rt
+                            .verify_steady_start
+                            .map(|t| t.elapsed().as_secs_f32())
+                            .unwrap_or(0.0);
+                        if steady_elapsed >= limit {
                             self.write_verify_report();
                             self.should_exit = true;
                             event_loop.exit();
@@ -3217,7 +3251,11 @@ impl ApplicationHandler<UserEvent> for App {
 
         if let Some(limit) = self.verify.seconds {
             if let Some(rt) = &self.rt {
-                if rt.start_time.elapsed().as_secs_f32() >= limit {
+                let steady_done = rt
+                    .verify_steady_start
+                    .map(|t| t.elapsed().as_secs_f32() >= limit)
+                    .unwrap_or(false);
+                if steady_done || rt.start_time.elapsed().as_secs_f32() >= limit + 55.0 {
                     self.write_verify_report();
                     self.should_exit = true;
                     event_loop.exit();
@@ -3410,7 +3448,9 @@ impl ApplicationHandler<UserEvent> for App {
 /// Target background refresh cadence for the settings window so live visualizers (equalizer,
 /// idle-freeze bar, system telemetry) stay fluid without burning unnecessary CPU when static.
 fn desired_ui_idle_interval(settings: &Settings, rt: &Runtime) -> Duration {
-    if settings.audio_react_enabled && rt.ui_state.active_tab == ui::UiTab::Lighting {
+    if rt.gpu.overlay.shared.compiling_status().is_some() {
+        Duration::from_millis(33)
+    } else if settings.audio_react_enabled && rt.ui_state.active_tab == ui::UiTab::Lighting {
         Duration::from_millis(16)
     } else if rt.ui_state.active_tab == ui::UiTab::Frost
         && (rt.idle_freeze_test_mode || rt.idle_freeze_progress > 0.001)
@@ -3662,9 +3702,19 @@ fn main() {
         return;
     }
     let (settings, startup_notice) = if verify.seconds.is_some() {
-        let mut s = Settings::default();
+        let mut s = if verify.clean_start {
+            Settings::clean_first_launch()
+        } else {
+            Settings::default()
+        };
+        if verify.low_end {
+            s.apply_low_end_preset();
+        }
         if let Some(n) = verify.snow_amount {
             s.snow_amount = n;
+            if n > 0 && !verify.clean_start {
+                s.snow_enabled = true;
+            }
         }
         if let Some(q) = verify.quality {
             s.render_quality = q;
