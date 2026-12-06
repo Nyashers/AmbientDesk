@@ -5,6 +5,9 @@ use std::path::PathBuf;
 pub const APP_NAME: &str = "AmbientDesk";
 pub const APP_SUBTITLE: &str = "Snow Season";
 pub const APP_VERSION: &str = "0.5 Beta Ru";
+pub const APP_CURRENT_TAG: &str = "v0.5.0-beta";
+pub const APP_GITHUB_REPO: &str = "Nyashers/AmbientDesk";
+pub const APP_RELEASES_URL: &str = "https://github.com/Nyashers/AmbientDesk/releases";
 pub const MAX_CUSTOM_PALETTE_COLORS: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +345,7 @@ pub struct Settings {
     pub physics_detail: PhysicsDetail,
     pub auto_pause_fullscreen: bool,
     pub safe_gaming_overlay: bool,
+    pub check_updates_on_startup: bool,
     pub monitor_mode: MonitorMode,
     pub target_monitor_id: String,
     pub secondary_monitor_scale: f32,
@@ -550,6 +554,7 @@ impl Default for Settings {
             physics_detail: PhysicsDetail::Detailed,
             auto_pause_fullscreen: true,
             safe_gaming_overlay: false,
+            check_updates_on_startup: true,
             monitor_mode: MonitorMode::Primary,
             target_monitor_id: String::new(),
             secondary_monitor_scale: 0.80,
@@ -1207,6 +1212,7 @@ impl Settings {
         let physics_detail = self.physics_detail;
         let auto_pause_fullscreen = self.auto_pause_fullscreen;
         let safe_gaming_overlay = self.safe_gaming_overlay;
+        let check_updates_on_startup = self.check_updates_on_startup;
         let monitor_mode = self.monitor_mode;
         let target_monitor_id = self.target_monitor_id.clone();
         let secondary_monitor_scale = self.secondary_monitor_scale;
@@ -1236,6 +1242,7 @@ impl Settings {
         self.physics_detail = physics_detail;
         self.auto_pause_fullscreen = auto_pause_fullscreen;
         self.safe_gaming_overlay = safe_gaming_overlay;
+        self.check_updates_on_startup = check_updates_on_startup;
         self.monitor_mode = monitor_mode;
         self.target_monitor_id = target_monitor_id;
         self.secondary_monitor_scale = secondary_monitor_scale;

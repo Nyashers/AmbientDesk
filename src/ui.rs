@@ -7,9 +7,10 @@ use crate::settings::{
     FrostPattern, GarlandLayout, GarlandMode, GarlandPalette, GarlandStyle, GlowBlendMode,
     IdleFreezeScenario, LensFlareStyle, MonitorMode, MotionBlurStyle, OverlayLayerMode,
     is_portable_mode, PhysicsDetail, RenderQuality, Settings, SnowGlassLayer, UiTheme,
-    WireMaterial, WireStyle, APP_NAME, APP_SUBTITLE, APP_VERSION, MAX_CUSTOM_PALETTE_COLORS,
+    WireMaterial, WireStyle, APP_NAME, APP_RELEASES_URL, APP_SUBTITLE, APP_VERSION,
+    MAX_CUSTOM_PALETTE_COLORS,
 };
-use crate::sys_events::{DiurnalMood, WeatherSnapshot};
+use crate::sys_events::{DiurnalMood, UpdateSnapshot, WeatherSnapshot};
 use crate::win_util::{load_cyrillic_font_bytes, MonitorInfo};
 use std::path::Path;
 use std::sync::Arc;
@@ -42,6 +43,8 @@ pub struct UiState {
     /// Theme the native window border was last coloured for.
     /// Signature of the theme/custom colours last painted onto the native Win11 border.
     pub frame_theme_applied: Option<u64>,
+    /// Hides the in-app GitHub update notice for the current session.
+    pub update_banner_dismissed: bool,
 }
 
 impl Default for UiState {
@@ -57,6 +60,7 @@ impl Default for UiState {
             confirm_reset: false,
             window_rounded: false,
             frame_theme_applied: None,
+            update_banner_dismissed: false,
         }
     }
 }
@@ -119,6 +123,7 @@ pub struct UiLiveTelemetry<'a> {
     pub idle_seconds: f32,
     pub idle_freeze_progress: f32,
     pub idle_freeze_test_active: bool,
+    pub update: &'a UpdateSnapshot,
 }
 
 #[derive(Default)]
@@ -154,6 +159,8 @@ pub struct UiAction {
     pub toggle_preview: bool,
     pub toggle_overlay_pause: bool,
     pub toggle_idle_freeze_test: bool,
+    pub check_updates_now: bool,
+    pub open_github_url: Option<String>,
     pub quit: bool,
     /// Custom window frame: start moving or resizing the settings window, or minimise it.
     pub drag_window: bool,
@@ -1777,6 +1784,28 @@ pub fn draw_settings_ui(
                             );
                         });
                     });
+            }
+
+            if live.update.update_available && !state.update_banner_dismissed {
+                ui.add_space(6.0);
+                notice_banner(
+                    ui,
+                    palette::ok(),
+                    &format!("Доступно обновление: {}", live.update.latest_tag),
+                    |ui| {
+                        if compact_pill_button(ui, "Скачать с GitHub", true).clicked() {
+                            let url = if live.update.release_url.is_empty() {
+                                APP_RELEASES_URL.to_owned()
+                            } else {
+                                live.update.release_url.clone()
+                            };
+                            action.open_github_url = Some(url);
+                        }
+                        if compact_pill_button(ui, "Позже", false).clicked() {
+                            state.update_banner_dismissed = true;
+                        }
+                    },
+                );
             }
 
             if edit_mode {
@@ -5892,7 +5921,7 @@ fn draw_system_tab(
     section_card(ui, "О программе", |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new(format!("{APP_NAME} — {APP_SUBTITLE}"))
+                egui::RichText::new(format!("{APP_NAME} - {APP_SUBTITLE}"))
                     .size(12.5)
                     .family(heading_family())
                     .color(palette::text_primary()),
@@ -5912,13 +5941,59 @@ fn draw_system_tab(
             "Режим хранения: профиль пользователя (%APPDATA%\\AmbientDesk). Для портативного режима создайте рядом с exe файл portable.txt."
         };
         subtle_hint(ui, storage_hint);
-        if settings.welcome_dismissed {
-            ui.add_space(4.0);
-            if compact_pill_button(ui, "Показать приветствие", false).clicked() {
+
+        subtle_divider(ui);
+
+        if ui_toggle_row(
+            ui,
+            "Проверять обновления при запуске",
+            Some("Тихая проверка новых релизов на GitHub без автоскачивания файлов"),
+            &mut settings.check_updates_on_startup,
+        ) {
+            action.settings_changed = true;
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let status_str = if live.update.status_text.is_empty() {
+                "Обновления проверяются через GitHub Releases"
+            } else {
+                live.update.status_text.as_str()
+            };
+            let status_col = if live.update.update_available {
+                palette::ok()
+            } else {
+                palette::text_muted()
+            };
+            ui.label(egui::RichText::new(status_str).size(11.0).color(status_col));
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let btn_lbl = if live.update.checking {
+                "Проверяю..."
+            } else {
+                "Проверить обновления"
+            };
+            ui.add_enabled_ui(!live.update.checking, |ui| {
+                if compact_pill_button(ui, btn_lbl, false).clicked() {
+                    state.update_banner_dismissed = false;
+                    action.check_updates_now = true;
+                }
+            });
+            if compact_pill_button(ui, "GitHub Releases", live.update.update_available).clicked() {
+                let url = if live.update.update_available && !live.update.release_url.is_empty() {
+                    live.update.release_url.clone()
+                } else {
+                    APP_RELEASES_URL.to_owned()
+                };
+                action.open_github_url = Some(url);
+            }
+            if settings.welcome_dismissed
+                && compact_pill_button(ui, "Приветствие", false).clicked()
+            {
                 settings.welcome_dismissed = false;
                 action.settings_changed = true;
             }
-        }
+        });
     });
 
     ui.add_space(8.0);
@@ -5971,6 +6046,7 @@ mod tests {
         let mut state = UiState::default();
         let load = SystemLoadInfo::default();
         let weather = WeatherSnapshot::default();
+        let update = UpdateSnapshot::default();
         let errors: [Option<String>; 4] = Default::default();
         let live = UiLiveTelemetry {
             monitors: &[],
@@ -5984,6 +6060,7 @@ mod tests {
             idle_seconds: 0.0,
             idle_freeze_progress: 0.0,
             idle_freeze_test_active: false,
+            update: &update,
         };
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(468.0, 6000.0));
         for tab in [UiTab::Snow, UiTab::Frost, UiTab::Garland, UiTab::Lighting, UiTab::System] {
@@ -6040,6 +6117,7 @@ mod tests {
             ..Default::default()
         };
         let weather = WeatherSnapshot::default();
+        let update = UpdateSnapshot::default();
         let errors: [Option<String>; 4] = Default::default();
         let live = UiLiveTelemetry {
             monitors: &[],
@@ -6053,6 +6131,7 @@ mod tests {
             idle_seconds: 0.0,
             idle_freeze_progress: 0.0,
             idle_freeze_test_active: false,
+            update: &update,
         };
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(468.0, 2000.0))),

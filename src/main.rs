@@ -26,7 +26,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sys_events::{
-    apply_system_modulation, current_diurnal_mood, step_idle_freeze_progress, WeatherWorker,
+    apply_system_modulation, current_diurnal_mood, step_idle_freeze_progress, UpdateChecker,
+    WeatherWorker,
 };
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -40,8 +41,8 @@ use win_util::{
     ensure_overlays_above_taskbar, ensure_overlays_desktop_only, enumerate_monitors,
     find_desktop_host_hwnd, install_modal_keepalive_timer, is_fullscreen_app_active,
     is_in_modal_loop, is_left_mouse_down, lift_ui_above_overlays, move_resize_overlay,
-    notify_about_to_wait_alive,
-    overlay_clickthrough_check, resolve_target_monitors, round_window_corners,
+    notify_about_to_wait_alive, open_github_url, overlay_clickthrough_check,
+    resolve_target_monitors, round_window_corners,
     set_exclude_from_capture, set_window_border_color, show_message_box, system_idle_seconds,
     uninstall_modal_keepalive_timer, update_modal_keepalive_targets, MonitorInfo,
     ProcessPerfSampler,
@@ -290,6 +291,7 @@ struct Runtime {
 
     audio: AudioReactor,
     weather: WeatherWorker,
+    updater: UpdateChecker,
     hotkeys: Option<HotkeyManager>,
     last_active_frost_mode: FrostMode,
 
@@ -548,6 +550,10 @@ impl App {
             self.verify.seconds.is_none() && self.settings.weather_sync_enabled,
             self.settings.weather_city.clone(),
         );
+        let updater = UpdateChecker::new();
+        if self.verify.seconds.is_none() && self.settings.check_updates_on_startup {
+            updater.check_async();
+        }
         let hotkeys = if self.verify.seconds.is_none() {
             let p = self.proxy.clone();
             Some(HotkeyManager::new(
@@ -629,6 +635,7 @@ impl App {
             preview: None,
             audio,
             weather,
+            updater,
             hotkeys,
             last_active_frost_mode,
             start_time: now,
@@ -1514,6 +1521,14 @@ impl App {
                 rt.weather.request_refresh();
             }
         }
+        if action.check_updates_now {
+            rt.updater.check_async();
+            rt.next_ui_tick = Instant::now();
+            rt.ui_window.request_redraw();
+        }
+        if let Some(url) = action.open_github_url {
+            let _ = open_github_url(&url);
+        }
         if action.hotkeys_changed {
             if let Some(hk) = &rt.hotkeys {
                 hk.update(hotkey_desired_from_settings(&self.settings));
@@ -2329,6 +2344,7 @@ impl ApplicationHandler<UserEvent> for App {
                     let mut action = UiAction::default();
                     let pv_open = rt.preview.as_ref().is_some_and(|pv| pv.visible);
                     let (weather_snap, weather_fetching) = rt.weather.snapshot();
+                    let update_snap = rt.updater.snapshot();
                     let hk_errors = rt
                         .hotkeys
                         .as_ref()
@@ -2357,6 +2373,7 @@ impl ApplicationHandler<UserEvent> for App {
                         idle_seconds: rt.idle_seconds,
                         idle_freeze_progress: rt.idle_freeze_progress,
                         idle_freeze_test_active: rt.idle_freeze_test_mode,
+                        update: &update_snap,
                     };
                     let full_output = rt.egui_ctx.run_ui(raw_input, |ui| {
                         action = draw_settings_ui(

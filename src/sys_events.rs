@@ -1,6 +1,7 @@
 use crate::audio_react::AudioLevels;
 use crate::settings::{
-    AudioReactMode, FrostMode, IdleFreezeScenario, LensFlareStyle, Settings,
+    AudioReactMode, FrostMode, IdleFreezeScenario, LensFlareStyle, Settings, APP_CURRENT_TAG,
+    APP_GITHUB_REPO, APP_RELEASES_URL, APP_VERSION,
 };
 use serde_json::Value;
 use std::ffi::c_void;
@@ -728,6 +729,150 @@ pub fn apply_system_modulation(
     eff
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct UpdateSnapshot {
+    pub checked: bool,
+    pub checking: bool,
+    pub update_available: bool,
+    pub latest_tag: String,
+    pub release_url: String,
+    pub status_text: String,
+}
+
+#[derive(serde::Deserialize)]
+struct GhReleaseItem {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    draft: bool,
+}
+
+/// Parses a version tag like `v0.5.0-beta`, `v0.6.0-beta.2`, or `v1.0.0` into a sortable key
+/// `(major, minor, patch, is_stable, pre_rank, pre_num)` where stable > rc > beta > alpha.
+pub fn parse_release_version(tag: &str) -> Option<(u32, u32, u32, u8, u8, u32)> {
+    let trimmed = tag.trim().trim_start_matches(['v', 'V']);
+    let (core, pre) = match trimmed.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (trimmed, None),
+    };
+    let mut nums = core.split('.');
+    let major = nums.next()?.parse::<u32>().ok()?;
+    let minor = nums.next().unwrap_or("0").parse::<u32>().ok()?;
+    let patch = nums.next().unwrap_or("0").parse::<u32>().ok()?;
+    let (is_stable, pre_rank, pre_num) = match pre {
+        None => (1u8, 255u8, 0u32),
+        Some(p) => {
+            let low = p.to_ascii_lowercase();
+            let rank = if low.starts_with("rc") {
+                3
+            } else if low.starts_with("beta") {
+                2
+            } else if low.starts_with("alpha") {
+                1
+            } else {
+                0
+            };
+            let digits: String = low.chars().filter(|c| c.is_ascii_digit()).collect();
+            let num = digits.parse::<u32>().unwrap_or(0);
+            (0u8, rank, num)
+        }
+    };
+    Some((major, minor, patch, is_stable, pre_rank, pre_num))
+}
+
+pub fn is_newer_release_tag(current_tag: &str, remote_tag: &str) -> bool {
+    match (
+        parse_release_version(current_tag),
+        parse_release_version(remote_tag),
+    ) {
+        (Some(cur), Some(rem)) => rem > cur,
+        _ => false,
+    }
+}
+
+pub struct UpdateChecker {
+    state: Arc<Mutex<UpdateSnapshot>>,
+}
+
+impl UpdateChecker {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(UpdateSnapshot::default())),
+        }
+    }
+
+    pub fn snapshot(&self) -> UpdateSnapshot {
+        self.state.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    pub fn check_async(&self) {
+        {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            if guard.checking {
+                return;
+            }
+            guard.checking = true;
+            guard.status_text = "Проверяю релизы на GitHub...".to_owned();
+        }
+
+        let shared = Arc::clone(&self.state);
+        let _ = thread::Builder::new()
+            .name("ambientdesk-updater".to_owned())
+            .spawn(move || {
+                let path = format!("/repos/{APP_GITHUB_REPO}/releases?per_page=5");
+                let res = winhttp_get("api.github.com", &path).and_then(|body| {
+                    let items: Vec<GhReleaseItem> = serde_json::from_str(&body)
+                        .map_err(|_| "Некорректный ответ GitHub API".to_owned())?;
+                    Ok(items)
+                });
+
+                if let Ok(mut guard) = shared.lock() {
+                    guard.checking = false;
+                    guard.checked = true;
+                    match res {
+                        Ok(items) => {
+                            let latest = items
+                                .into_iter()
+                                .filter(|it| !it.draft && !it.tag_name.trim().is_empty())
+                                .max_by_key(|it| parse_release_version(&it.tag_name));
+                            if let Some(rel) = latest {
+                                let safe_url = if rel
+                                    .html_url
+                                    .starts_with("https://github.com/Nyashers/AmbientDesk")
+                                {
+                                    rel.html_url
+                                } else {
+                                    APP_RELEASES_URL.to_owned()
+                                };
+                                guard.latest_tag = rel.tag_name.clone();
+                                guard.release_url = safe_url;
+                                if is_newer_release_tag(APP_CURRENT_TAG, &rel.tag_name) {
+                                    guard.update_available = true;
+                                    guard.status_text =
+                                        format!("Доступно обновление: {}", rel.tag_name);
+                                } else {
+                                    guard.update_available = false;
+                                    guard.status_text =
+                                        format!("Актуальная версия ({APP_VERSION})");
+                                }
+                            } else {
+                                guard.update_available = false;
+                                guard.status_text = format!("Актуальная версия ({APP_VERSION})");
+                            }
+                        }
+                        Err(e) => {
+                            guard.status_text = format!("Не удалось проверить: {e}");
+                        }
+                    }
+                }
+            });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,5 +974,15 @@ mod tests {
         let full_bliz = apply_system_modulation(&base, AudioLevels::default(), None, None, 1.0);
         assert!(full_bliz.snow_enabled && full_bliz.snow_amount > base.snow_amount);
         assert!(full_bliz.wind.abs() > base.wind.abs());
+    }
+
+    #[test]
+    fn release_tag_comparison_handles_betas_and_stable() {
+        assert!(is_newer_release_tag("v0.5.0-beta", "v0.6.0-beta"));
+        assert!(is_newer_release_tag("v0.5.0-beta", "v0.5.0"));
+        assert!(is_newer_release_tag("v0.5.0-beta", "v0.5.0-beta.2"));
+        assert!(is_newer_release_tag("v0.5.0-beta", "v1.0.0"));
+        assert!(!is_newer_release_tag("v0.5.0-beta", "v0.5.0-beta"));
+        assert!(!is_newer_release_tag("v0.5.0-beta", "v0.4.9"));
     }
 }
