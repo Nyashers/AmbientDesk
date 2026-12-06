@@ -476,7 +476,7 @@ impl App {
         };
 
         let ui_attrs = WindowAttributes::default()
-            .with_title("AmbientDesk — Snow Season (0.5 Beta Ru)")
+            .with_title("AmbientDesk - Snow Season (0.5.1 Beta Ru)")
             .with_inner_size(LogicalSize::new(468.0, 780.0))
             .with_min_inner_size(LogicalSize::new(430.0, 560.0))
             .with_position(PhysicalPosition::new(ui_pos_x, ui_pos_y))
@@ -2074,7 +2074,7 @@ fn build_tray(settings: &Settings, profiles: &[String]) -> Option<TrayHandles> {
     ]);
 
     let tray = TrayIconBuilder::new()
-        .with_tooltip("AmbientDesk — Snow Season (0.5 Beta Ru)")
+        .with_tooltip("AmbientDesk - Snow Season (0.5.1 Beta Ru)")
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .with_icon(icon)

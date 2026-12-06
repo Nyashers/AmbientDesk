@@ -52,8 +52,8 @@ fn main() {
         "#pragma code_page(65001)\n\
          {ico_line}\
          1 VERSIONINFO\n\
-         FILEVERSION 0,5,0,0\n\
-         PRODUCTVERSION 0,5,0,0\n\
+         FILEVERSION 0,5,1,0\n\
+         PRODUCTVERSION 0,5,1,0\n\
          FILEFLAGSMASK 0x3fL\n\
          FILEFLAGS 0x2L\n\
          FILEOS 0x40004L\n\
@@ -66,12 +66,12 @@ fn main() {
              BEGIN\n\
                VALUE \"CompanyName\", \"AmbientDesk\"\n\
                VALUE \"FileDescription\", \"AmbientDesk - Snow Season (Desktop GPU Overlay)\"\n\
-               VALUE \"FileVersion\", \"0.5.0.0\"\n\
+               VALUE \"FileVersion\", \"0.5.1.0\"\n\
                VALUE \"InternalName\", \"AmbientDesk\"\n\
                VALUE \"LegalCopyright\", \"AmbientDesk\"\n\
                VALUE \"OriginalFilename\", \"AmbientDesk.exe\"\n\
                VALUE \"ProductName\", \"AmbientDesk\"\n\
-               VALUE \"ProductVersion\", \"0.5 Beta Ru\"\n\
+               VALUE \"ProductVersion\", \"0.5.1 Beta Ru\"\n\
              END\n\
            END\n\
            BLOCK \"VarFileInfo\"\n\

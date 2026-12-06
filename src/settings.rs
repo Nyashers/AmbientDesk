@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 pub const APP_NAME: &str = "AmbientDesk";
 pub const APP_SUBTITLE: &str = "Snow Season";
-pub const APP_VERSION: &str = "0.5 Beta Ru";
-pub const APP_CURRENT_TAG: &str = "v0.5.0-beta";
+pub const APP_VERSION: &str = "0.5.1 Beta Ru";
+pub const APP_CURRENT_TAG: &str = "v0.5.1-beta";
 pub const APP_GITHUB_REPO: &str = "Nyashers/AmbientDesk";
 pub const APP_RELEASES_URL: &str = "https://github.com/Nyashers/AmbientDesk/releases";
 pub const MAX_CUSTOM_PALETTE_COLORS: usize = 6;

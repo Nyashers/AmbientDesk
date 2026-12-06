@@ -17,7 +17,7 @@ if ($env:USERPROFILE) {
 $settingsSrc = Get-Content (Join-Path $root 'src\settings.rs') -Raw -Encoding UTF8
 $appName = if ($settingsSrc -match 'pub const APP_NAME:\s*&str\s*=\s*"([^"]+)"') { $Matches[1] } else { 'AmbientDesk' }
 $appSub  = if ($settingsSrc -match 'pub const APP_SUBTITLE:\s*&str\s*=\s*"([^"]+)"') { $Matches[1] } else { 'Snow Season' }
-$appVer  = if ($settingsSrc -match 'pub const APP_VERSION:\s*&str\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.5 Beta Ru' }
+$appVer  = if ($settingsSrc -match 'pub const APP_VERSION:\s*&str\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.5.1 Beta Ru' }
 $safeVer = ($appVer -replace '[^A-Za-z0-9._-]+', '_').Trim('_')
 
 if (-not $SkipBuild) {

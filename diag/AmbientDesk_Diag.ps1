@@ -12,6 +12,7 @@ function Find-AmbientDeskExe {
     if ($Explicit -and (Test-Path $Explicit)) { return (Resolve-Path $Explicit).Path }
     $candidates = @(
         (Join-Path $scriptDir 'AmbientDesk.exe'),
+        (Join-Path $scriptDir '..\dist\AmbientDesk_0.5.1_Beta_Ru\AmbientDesk.exe'),
         (Join-Path $scriptDir '..\dist\AmbientDesk_0.5_Beta_Ru\AmbientDesk.exe'),
         (Join-Path $scriptDir '..\target\release\AmbientDesk.exe')
     )
