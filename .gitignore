@@ -1,0 +1,18 @@
+# Rust build output & release bundles
+/target/
+/dist/
+
+# Local runtime/portable data & diagnostics
+AmbientDesk_Data/
+portable.txt
+*.log
+diag/AmbientDesk_Diag_Report.txt
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/
